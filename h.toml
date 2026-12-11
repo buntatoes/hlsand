@@ -1,0 +1,10 @@
+[package]
+name = "hlsand"
+version = "0.1.0"
+license = "BSD-3-Clause"
+entry = "src/hlsand.hln"
+opt = 3
+
+[dependencies]
+hlwin = { github = "buntatoes/hllibs", tag = "v0.3.0", subdir = "hlwin" }
+hlgraphics = { github = "buntatoes/hllibs", tag = "v0.3.0", subdir = "hlgraphics" }

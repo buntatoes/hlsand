@@ -1,0 +1,123 @@
+.TH HLSAND 1 "December 2026" "hlsand 0.1.0" "User Commands"
+.SH NAME
+hlsand \- multi-threaded falling-sand thermodynamics sandbox written in H
+.SH SYNOPSIS
+.B hlsand
+.RI [ options ]
+.SH DESCRIPTION
+.B hlsand
+is an interactive cellular physics and thermodynamics sandbox written in a single H source file
+.RI ( src/hlsand.hln )
+using
+.BR hlwin (3)
+and
+.BR hlgraphics (3).
+It defaults to a 1920x1080 grid (2,073,600 8-byte cells) updated across four parallel 32x32 checkerboard chunk phases and rendered to ARGB8888 inside
+.B @[nogc]
+worker loops with a downsampled RGB bloom lightfield, bilinear surface illumination, neighbor-aware material shaders, gravitational lensing around Black Holes, volumetric tornado haze, branched lightning coronas, and blast shockwave distortion rings.
+.PP
+Simulated materials include Sand (with coastal wetness and steam drying), Water, Oil (iridescent sheen), Fire (blackbody flame and ion plasma embers), Acid, translucent Smoke, Gunpowder, stratified Stone/Basalt, bark and canopy Wood, flowing Lava crust, and condensing Steam, with heat diffusion, phase transitions, density buoyancy, chemical dissolution, freefall acceleration, and fixed-point DDA ballistic debris. Each run procedurally generates a multi-biome cross-section world with caverns, magma chambers, aquifers, oil/acid/gunpowder pockets, volcano calderas, forest trees, sky islands, and an integrated citadel (or passes \fB\-\-castle\fR for the symmetric castle arena).
+.PP
+Display output prefers Wayland
+.RI ( wl_shm )
+and falls back to X11 or XWayland
+.RI ( libX11.so.6 ).
+Pass
+.B \-\-bench
+to run the simulation and CPU renderer headless with no display server.
+.SH OPTIONS
+.TP
+.BR \-w ", " \-\-width " " \fIN\fR
+World and initial window width in pixels (clamped 320..3840; default: 1920).
+.TP
+.BR \-H ", " \-\-height " " \fIN\fR
+World and initial window height in pixels (clamped 240..2160; default: 1080).
+.TP
+.BR \-T ", " \-\-threads " " \fIN\fR
+Worker slot count including the main thread (default: detected logical CPUs up to 16; hard cap 32).
+.TP
+.B \-\-seed \fIN\fR
+Use a fixed 32-bit seed for deterministic procedural terrain generation.
+.TP
+.B \-\-castle
+Start with the classic symmetric castle arena instead of a full procedural world.
+.TP
+.B \-\-fullscreen
+Start in fullscreen mode (default; requests \fBxdg_toplevel.set_fullscreen\fR on Wayland and \fB_NET_WM_STATE_FULLSCREEN\fR on X11).
+.TP
+.BR \-W ", " \-\-windowed
+Start in a tiled or floating window instead of fullscreen.
+.TP
+.B \-\-wayland
+Force the Wayland backend instead of automatic detection.
+.TP
+.B \-\-x11
+Force the X11 / XWayland backend instead of automatic detection.
+.TP
+.B \-\-bench
+Run the headless simulation and pixel render benchmark without opening a window.
+.TP
+.BR \-n ", " \-\-frames " " \fIN\fR
+Number of frames for
+.B \-\-bench
+(clamped 1..10000; default: 240).
+.TP
+.BR \-h ", " \-\-help
+Print usage summary and exit.
+.TP
+.BR \-V ", " \-\-version
+Print version and exit.
+.SH CONTROLS
+.TP
+.B Left Mouse Button
+Select elements/tools on the HUD bars, paint continuous material strokes, trigger bombs/meteors/lightning/eruptions, or place and drag persistent Tornados, Vortices, Black Holes, and Repulsors. Hold \fBShift\fR while dragging to erase cells; hold \fBCtrl\fR when placing a Tornado or Vortex to reverse spin.
+.TP
+.B Middle Mouse Button / Alt+Left Drag
+Click to sample the material under the cursor (eyedropper), or drag while zoomed in to pan the camera. Hold \fBCtrl\fR + middle click for a larger demolition blast.
+.TP
+.B Mouse Wheel
+Zoom in and out (\fB1.0x\fR to \fB12.0x\fR) anchored at the cursor. Hold \fBShift\fR + wheel (or press \fB[\fR / \fB]\fR) to resize brush radius (2..64 pixels).
+.TP
+.BR 1 \- 9 ", " 0 ", " \- ", " =
+Select element and switch back to the Paint tool: Sand (\fB1\fR), Water (\fB2\fR), Oil (\fB3\fR), Fire (\fB4\fR), Acid (\fB5\fR), Smoke (\fB6\fR), Gunpowder (\fB7\fR), Stone (\fB8\fR), Wood (\fB9\fR), Lava (\fB0\fR), Steam (\fB\-\fR), or Empty (\fB=\fR).
+.TP
+.BR P ", " T ", " V ", " B ", " G ", " M ", " L ", " K
+Switch active tool: Paint (\fBP\fR), Tornado (\fBT\fR), Vortex (\fBV\fR), Black Hole (\fBB\fR), Repulsor (\fBG\fR), Meteor Strike (\fBM\fR), Lightning Strike (\fBL\fR), or Volcanic Eruption (\fBK\fR).
+.TP
+.B Right Mouse Button
+Detonate an explosive blast at the cursor (hold \fBShift\fR to erase cells; hold \fBCtrl\fR to delete the nearest anomaly — fed Black Holes detonate in a supernova when removed).
+.TP
+.B Space
+Pause or resume the simulation step.
+.TP
+.B Z
+Reset camera zoom and pan back to \fB1.0x\fR without resetting the world.
+.TP
+.B N
+Clear all active Tornados, Vortices, Black Holes, and Repulsors.
+.TP
+.B R
+Full reset: generate a new procedural world seed, clear active anomalies, reset zoom to \fB1.0x\fR, and unpause.
+.TP
+.BR X ", " Backspace
+Clear the world to empty air and remove active anomalies.
+.TP
+.B C
+Build the classic symmetric castle arena.
+.TP
+.B E
+Drop burning gunpowder bursts across the top of the arena.
+.TP
+.BR F11 ", " F
+Toggle fullscreen mode at runtime.
+.TP
+.B H
+Show or hide the HUD bars, anomaly markers, and brush crosshair.
+.TP
+.BR Q ", " Esc
+Quit.
+.SH LICENSE
+BSD 3-Clause License (Copyright (c) 2026 buntatoes).
+.SH SEE ALSO
+.BR hlwin (3),
+.BR hlc (1)

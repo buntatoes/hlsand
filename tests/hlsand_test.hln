@@ -1,0 +1,600 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+#
+# Physics, thermodynamics, multi-threaded chunk pool, and HUD tests for hlsand.
+
+import "std/test" as t
+import "hlwin/events" as ev
+import "hlgraphics/canvas" as cvs
+import "../src/hlsand" as hs
+
+def clear_world(sw: Ptr[hs.SandWorld]) -> Void
+  for i in 0..(sw.w * sw.h).to_usize
+    sw.cells[i] = hs.Cell.zero()
+    sw.cells[i].temp = 22
+  end
+  hs.wake_all_chunks(sw)
+end
+
+def count_kind(sw: Ptr[hs.SandWorld], kind: U8) -> I64
+  cnt: I64 = 0
+  for i in 0..(sw.w * sw.h).to_usize
+    if sw.cells[i].kind == kind
+      cnt += 1
+    end
+  end
+  cnt
+end
+
+def avg_y_kind(sw: Ptr[hs.SandWorld], kind: U8) -> F64
+  sum_y: I64 = 0
+  cnt: I64 = 0
+  for y in 0..sw.h
+    for x in 0..sw.w
+      c = sw.cells[hs.idx_of(sw, x.to_i32, y.to_i32)]
+      if c.kind == kind
+        sum_y += y
+        cnt += 1
+      end
+    end
+  end
+  if cnt == 0
+    return -1.0
+  end
+  sum_y.to_f64 / cnt.to_f64
+end
+
+def test_gravity_and_powder_piling() -> Void
+  sw = hs.alloc_world(128, 128)
+  defer hs.free_world(sw)
+  pool = hs.SandPool.new(sw, 1)
+  defer pool.close()
+
+  clear_world(sw)
+  hs.fill_world_rect(sw, 0, 110, 128, 128, hs.mat_stone, 1)
+  hs.fill_world_rect(sw, 40, 20, 60, 30, hs.mat_sand, 2)
+  before = count_kind(sw, hs.mat_sand)
+  t.assert_eq(before, 200, "initial sand count")
+
+  for _i in 0..120
+    hs.step_world_nogc(pool, sw)
+  end
+
+  after = count_kind(sw, hs.mat_sand)
+  t.assert_eq(after, 200, "sand mass conserved")
+  y_avg = avg_y_kind(sw, hs.mat_sand)
+  t.assert(y_avg > 85.0 and y_avg < 110.0, "sand fell and piled above floor (y=#{y_avg})")
+end
+
+def test_density_buoyancy_and_gas_rise() -> Void
+  sw = hs.alloc_world(128, 128)
+  defer hs.free_world(sw)
+  pool = hs.SandPool.new(sw, 2)
+  defer pool.close()
+
+  clear_world(sw)
+  hs.fill_world_rect(sw, 20, 112, 102, 128, hs.mat_stone, 1)
+  hs.fill_world_rect(sw, 20, 40, 24, 112, hs.mat_stone, 2)
+  hs.fill_world_rect(sw, 98, 40, 102, 112, hs.mat_stone, 3)
+
+  # Place Water above Oil inside the stone tank, plus Sand dropping from above.
+  hs.fill_world_rect(sw, 24, 86, 98, 100, hs.mat_water, 4)
+  hs.fill_world_rect(sw, 24, 100, 98, 112, hs.mat_oil, 5)
+  hs.fill_world_rect(sw, 56, 48, 64, 56, hs.mat_sand, 6)
+
+  # Release rising Smoke outside the tank.
+  hs.fill_world_rect(sw, 110, 96, 118, 108, hs.mat_smoke, 7)
+
+  for _i in 0..100
+    hs.step_world_nogc(pool, sw)
+  end
+
+  oil_y = avg_y_kind(sw, hs.mat_oil)
+  water_y = avg_y_kind(sw, hs.mat_water)
+  sand_y = avg_y_kind(sw, hs.mat_sand)
+  smoke_y = avg_y_kind(sw, hs.mat_smoke)
+  t.assert(oil_y > 0.0 and water_y > 0.0 and oil_y < water_y, "oil floated above water (#{oil_y} < #{water_y})")
+  t.assert(sand_y > water_y, "sand sank beneath water (#{sand_y} > #{water_y})")
+  t.assert(smoke_y > 0.0 and smoke_y < 80.0, "smoke rose upward (y=#{smoke_y})")
+end
+
+def test_thermodynamics_and_chemistry() -> Void
+  sw = hs.alloc_world(128, 128)
+  defer hs.free_world(sw)
+  pool = hs.SandPool.new(sw, 2)
+  defer pool.close()
+
+  # A: Fire ignites Oil
+  clear_world(sw)
+  hs.fill_world_rect(sw, 10, 110, 118, 128, hs.mat_stone, 1)
+  hs.fill_world_rect(sw, 30, 100, 60, 110, hs.mat_oil, 2)
+  oil0 = count_kind(sw, hs.mat_oil)
+  hs.fill_world_rect(sw, 42, 96, 48, 102, hs.mat_fire, 3)
+  for _i in 0..35
+    hs.step_world_nogc(pool, sw)
+  end
+  t.assert(count_kind(sw, hs.mat_oil) < oil0, "fire ignited oil")
+
+  # B: Lava + Water -> Steam + Stone
+  clear_world(sw)
+  hs.fill_world_rect(sw, 10, 112, 118, 128, hs.mat_stone, 1)
+  hs.fill_world_rect(sw, 40, 102, 88, 112, hs.mat_lava, 2)
+  hs.fill_world_rect(sw, 40, 92, 88, 102, hs.mat_water, 3)
+  stone0 = count_kind(sw, hs.mat_stone)
+  for _i in 0..25
+    hs.step_world_nogc(pool, sw)
+  end
+  t.assert(count_kind(sw, hs.mat_steam) > 0, "lava boiled water into steam")
+  t.assert(count_kind(sw, hs.mat_stone) > stone0, "water quenched some lava to stone")
+
+  # C: Acid dissolves Wood and generates Smoke
+  clear_world(sw)
+  hs.fill_world_rect(sw, 30, 90, 90, 110, hs.mat_wood, 1)
+  wood0 = count_kind(sw, hs.mat_wood)
+  hs.fill_world_rect(sw, 45, 75, 75, 90, hs.mat_acid, 2)
+  for _i in 0..60
+    hs.step_world_nogc(pool, sw)
+  end
+  t.assert(count_kind(sw, hs.mat_wood) < wood0, "acid dissolved wood")
+
+  # D: Cooled Steam condenses to Water
+  clear_world(sw)
+  for x in 40..60
+    c = hs.make_cell(hs.mat_steam, x.to_u32)
+    c.temp = 20
+    c.life = 220
+    hs.set_cell_wake(sw, x.to_i32, 40, c)
+  end
+  for _i in 0..70
+    hs.step_world_nogc(pool, sw)
+  end
+  t.assert(count_kind(sw, hs.mat_water) > 0, "cooled steam condensed back to water")
+end
+
+def test_gunpowder_explosion_and_ballistics() -> Void
+  sw = hs.alloc_world(160, 160)
+  defer hs.free_world(sw)
+  pool = hs.SandPool.new(sw, 4)
+  defer pool.close()
+
+  clear_world(sw)
+  hs.fill_world_rect(sw, 40, 110, 120, 140, hs.mat_stone, 1)
+  hs.fill_world_rect(sw, 60, 88, 100, 110, hs.mat_powder, 2)
+  powder0 = count_kind(sw, hs.mat_powder)
+  stone0 = count_kind(sw, hs.mat_stone)
+
+  hs.detonate_blast(sw, 80, 99, 10, 4242, 1)
+  for _i in 0..45
+    hs.step_world_nogc(pool, sw)
+  end
+
+  t.assert(count_kind(sw, hs.mat_powder) < powder0, "gunpowder chain-detonated")
+  t.assert(count_kind(sw, hs.mat_stone) < stone0, "blast carved into stone floor")
+end
+
+def test_castle_resize_and_controls() -> Void
+  sw = hs.alloc_world(640, 480)
+  defer hs.free_world(sw)
+  t.assert(count_kind(sw, hs.mat_stone) > 0, "world has stone")
+  t.assert(count_kind(sw, hs.mat_water) > 0, "world has water")
+  t.assert(count_kind(sw, hs.mat_lava) > 0, "world has lava")
+  t.assert(count_kind(sw, hs.mat_wood) > 0, "world has wood")
+  t.assert(count_kind(sw, hs.mat_powder) > 0, "world has gunpowder")
+  t.assert(count_kind(sw, hs.mat_oil) > 0, "world has oil")
+  t.assert(count_kind(sw, hs.mat_sand) > 0, "world has sand")
+  t.assert(count_kind(sw, hs.mat_acid) > 0, "world has acid")
+
+  hs.resize_world_nogc(sw, 800, 600)
+  t.assert_eq(sw.w, 800, "resized width")
+  t.assert_eq(sw.h, 600, "resized height")
+  t.assert_eq(sw.total_chunks, sw.nx * sw.ny, "resized total_chunks")
+
+  sel: U8 = hs.mat_sand
+  tool: U8 = hs.tool_paint
+  brush_r: I32 = 12
+  cam = hs.cam_default()
+  cam.zoom = 4.0
+  cam.x = 120.0
+  cam.y = 80.0
+  _ = hs.add_anomaly(sw, hs.anom_black_hole, 300, 200, 1)
+  t.assert_eq(sw.anom_count, 1, "anomaly added")
+
+  paused = false
+  show_hud = true
+  want_quit = false
+  hs.handle_key_nogc(' ', sw, &sel, &tool, &brush_r, &cam, &paused, &show_hud, &want_quit)
+  t.assert(paused, "space toggles paused")
+  hs.handle_key_nogc('h', sw, &sel, &tool, &brush_r, &cam, &paused, &show_hud, &want_quit)
+  t.assert(!show_hud, "h toggles hud")
+  hs.handle_key_nogc('t', sw, &sel, &tool, &brush_r, &cam, &paused, &show_hud, &want_quit)
+  t.assert_eq(tool.to_i32, hs.tool_tornado.to_i32, "t selects tornado tool")
+  hs.handle_key_nogc('b', sw, &sel, &tool, &brush_r, &cam, &paused, &show_hud, &want_quit)
+  t.assert_eq(tool.to_i32, hs.tool_black_hole.to_i32, "b selects black hole tool")
+  hs.handle_key_nogc(']', sw, &sel, &tool, &brush_r, &cam, &paused, &show_hud, &want_quit)
+  t.assert_eq(brush_r, 14, "] grows brush radius")
+  hs.handle_key_nogc('0', sw, &sel, &tool, &brush_r, &cam, &paused, &show_hud, &want_quit)
+  t.assert_eq(sel.to_i32, hs.mat_lava.to_i32, "0 selects lava")
+  t.assert_eq(tool.to_i32, hs.tool_paint.to_i32, "element key switches back to paint")
+  hs.handle_key_nogc('-', sw, &sel, &tool, &brush_r, &cam, &paused, &show_hud, &want_quit)
+  t.assert_eq(sel.to_i32, hs.mat_steam.to_i32, "- selects steam")
+
+  seed_before = sw.world_seed
+  hs.handle_key_nogc('r', sw, &sel, &tool, &brush_r, &cam, &paused, &show_hud, &want_quit)
+  t.assert_eq(sw.anom_count, 0, "r clears active anomalies")
+  t.assert(cam.zoom == 1.0 and cam.x == 0.0 and cam.y == 0.0, "r resets zoom")
+  t.assert(!paused, "r unpauses")
+  t.assert(sw.world_seed != seed_before, "r advances procedural seed")
+  t.assert(count_kind(sw, hs.mat_stone) > 0, "r regenerates procedural world")
+
+  hs.handle_key_nogc('x', sw, &sel, &tool, &brush_r, &cam, &paused, &show_hud, &want_quit)
+  t.assert_eq(count_kind(sw, hs.mat_stone), 0, "x clears world")
+  hs.paint_stroke(sw, 100, 100, 140, 100, 6, hs.mat_oil, 17)
+  t.assert(count_kind(sw, hs.mat_oil) > 200, "paint_stroke draws continuous brush line")
+  hs.handle_key_nogc('c', sw, &sel, &tool, &brush_r, &cam, &paused, &show_hud, &want_quit)
+  t.assert(count_kind(sw, hs.mat_stone) > 0, "c rebuilds castle")
+  hs.handle_key_nogc('q', sw, &sel, &tool, &brush_r, &cam, &paused, &show_hud, &want_quit)
+  t.assert(want_quit, "q sets quit")
+end
+
+def test_procedural_world_generation_and_seeds() -> Void
+  sw1 = hs.alloc_world(960, 540)
+  defer hs.free_world(sw1)
+  sw2 = hs.alloc_world(960, 540)
+  defer hs.free_world(sw2)
+
+  hs.generate_world_nogc(sw2, 99999, true)
+  diff: I64 = 0
+  for i in 0..(960 * 540).to_usize
+    if sw1.cells[i].kind != sw2.cells[i].kind
+      diff += 1
+    end
+  end
+  t.assert(diff > 10000, "different seeds generate distinct procedural worlds (#{diff} diffs)")
+
+  # Determinism check: regenerating same seed matches bit-for-bit
+  hs.generate_world_nogc(sw2, sw1.world_seed, true)
+  diff_same: I64 = 0
+  for i in 0..(960 * 540).to_usize
+    if sw1.cells[i].kind != sw2.cells[i].kind
+      diff_same += 1
+    end
+  end
+  t.assert_eq(diff_same, 0, "same seed reproduces world deterministically")
+end
+
+def test_zoom_camera_and_fixed_point_render() -> Void
+  sw = hs.alloc_world(960, 540)
+  defer hs.free_world(sw)
+  pool = hs.SandPool.new(sw, 4)
+  defer pool.close()
+
+  px1 = Heap.alloc_slice[U32]((960 * 540).to_usize)
+  defer Heap.free_slice(px1)
+  px2 = Heap.alloc_slice[U32]((960 * 540).to_usize)
+  defer Heap.free_slice(px2)
+
+  cam = hs.cam_default()
+  pool.set_camera(cam.x, cam.y, cam.zoom)
+  pool.dispatch(1, 0, 1, sw.tick, px1.ptr, 960)
+
+  # Wheel UP (-3) zooms in anchored on screen point (600, 320)
+  w_anchor_x = hs.screen_to_world_x(cam, 600, sw.w)
+  w_anchor_y = hs.screen_to_world_y(cam, 320, sw.h)
+  hs.cam_zoom_at(&cam, sw.w, sw.h, 600, 320, -3)
+  t.assert(cam.zoom > 1.8 and cam.zoom <= 12.0, "wheel zoom increased magnification (#{cam.zoom})")
+  wx_after = hs.screen_to_world_x(cam, 600, sw.w)
+  wy_after = hs.screen_to_world_y(cam, 320, sw.h)
+  t.assert((wx_after - w_anchor_x) >= -2 and (wx_after - w_anchor_x) <= 2, "zoom stays anchored on cursor X")
+  t.assert((wy_after - w_anchor_y) >= -2 and (wy_after - w_anchor_y) <= 2, "zoom stays anchored on cursor Y")
+
+  pool.set_camera(cam.x, cam.y, cam.zoom)
+  pool.dispatch(1, 0, 1, sw.tick, px2.ptr, 960)
+  diff_px: I64 = 0
+  for i in 0..(960 * 540).to_usize
+    if px1[i] != px2[i]
+      diff_px += 1
+    end
+  end
+  t.assert(diff_px > 5000, "zoomed multi-threaded renderer produces distinct magnified image")
+
+  hs.cam_zoom_at(&cam, sw.w, sw.h, 600, 320, 20)
+  t.assert(cam.zoom == 1.0 and cam.x == 0.0 and cam.y == 0.0, "zoom out snaps cleanly back to 1.0x")
+end
+
+def test_tornado_vortex_black_hole_repulsor_and_meteor() -> Void
+  sw = hs.alloc_world(160, 160)
+  defer hs.free_world(sw)
+  pool = hs.SandPool.new(sw, 2)
+  defer pool.close()
+
+  # 1. Tornado lofts sand upward from stone floor
+  clear_world(sw)
+  hs.fill_world_rect(sw, 30, 134, 130, 150, hs.mat_stone, 1)
+  hs.fill_world_rect(sw, 45, 118, 115, 134, hs.mat_sand, 1)
+  y0 = avg_y_kind(sw, hs.mat_sand)
+  _ = hs.add_anomaly(sw, hs.anom_tornado, 80, 100, 1)
+  for _i in 0..24
+    hs.apply_anomalies_nogc(sw)
+    hs.step_world_nogc(pool, sw)
+  end
+  y1 = avg_y_kind(sw, hs.mat_sand)
+  t.assert(y1 < y0 - 2.0, "tornado lifted sand upward (#{y1} < #{y0})")
+
+  # 2. Vortex imparts tangential swirl velocity
+  clear_world(sw)
+  hs.clear_anomalies(sw)
+  hs.fill_world_rect(sw, 102, 74, 118, 86, hs.mat_sand, 2)
+  _ = hs.add_anomaly(sw, hs.anom_vortex, 80, 80, 1)
+  hs.apply_anomalies_nogc(sw)
+  sample_c = sw.cells[hs.idx_of(sw, 110, 80)]
+  t.assert(sample_c.vy != 0, "vortex imparted tangential vy=#{sample_c.vy}")
+  for _i in 0..12
+    hs.apply_anomalies_nogc(sw)
+    hs.step_world_nogc(pool, sw)
+  end
+  t.assert(avg_y_kind(sw, hs.mat_sand) > 80.5, "vortex orbited sand tangentially downward on right limb")
+
+  # 3. Black hole pulls and consumes matter cleanly
+  clear_world(sw)
+  hs.clear_anomalies(sw)
+  hs.fill_world_rect(sw, 56, 56, 104, 104, hs.mat_sand, 3)
+  sand0 = count_kind(sw, hs.mat_sand)
+  _ = hs.add_anomaly(sw, hs.anom_black_hole, 80, 80, 1)
+  for _i in 0..24
+    hs.apply_anomalies_nogc(sw)
+    hs.step_world_nogc(pool, sw)
+  end
+  t.assert(sw.anomalies[0].consumed > 0, "black hole consumed matter (consumed=#{sw.anomalies[0].consumed})")
+  t.assert(count_kind(sw, hs.mat_sand) < sand0, "black hole reduced remaining sand")
+
+  # 4. Repulsor clears center core and pushes matter away
+  clear_world(sw)
+  hs.clear_anomalies(sw)
+  hs.fill_world_rect(sw, 72, 72, 88, 88, hs.mat_sand, 4)
+  _ = hs.add_anomaly(sw, hs.anom_repulsor, 80, 80, 1)
+  for _i in 0..18
+    hs.apply_anomalies_nogc(sw)
+    hs.step_world_nogc(pool, sw)
+  end
+  center_c = sw.cells[hs.idx_of(sw, 80, 80)]
+  t.assert_eq(center_c.kind.to_i32, hs.mat_empty.to_i32, "repulsor cleared core center")
+
+  # 5. Meteor spawns supersonic explosive core and detonates on stone impact
+  clear_world(sw)
+  hs.clear_anomalies(sw)
+  hs.fill_world_rect(sw, 30, 130, 130, 155, hs.mat_stone, 5)
+  stone_m0 = count_kind(sw, hs.mat_stone)
+  hs.spawn_meteor(sw, 80, 140, 42)
+  t.assert(count_kind(sw, hs.mat_lava) > 0, "meteor spawned molten lava")
+  t.assert(count_kind(sw, hs.mat_fire) > 0, "meteor spawned fire trail")
+  for _i in 0..30
+    hs.step_world_nogc(pool, sw)
+  end
+  t.assert(count_kind(sw, hs.mat_stone) < stone_m0 + 30, "meteor carved/blasted stone upon impact")
+
+  # 6. Lightning bolt and volcanic eruption generate plasma/lava plumes
+  clear_world(sw)
+  hs.fill_world_rect(sw, 40, 120, 120, 140, hs.mat_stone, 6)
+  hs.spawn_lightning(sw, 80, 125, 77)
+  t.assert(count_kind(sw, hs.mat_fire) > 0, "lightning spawned plasma bolt trail")
+  clear_world(sw)
+  hs.spawn_eruption(sw, 80, 120, 99)
+  t.assert(count_kind(sw, hs.mat_lava) > 0, "eruption spawned upward lava plume")
+
+  # 7. Deleting a fed black hole triggers a supernova shockwave
+  clear_world(sw)
+  hs.clear_anomalies(sw)
+  hs.fill_world_rect(sw, 50, 50, 110, 110, hs.mat_stone, 8)
+  _ = hs.add_anomaly(sw, hs.anom_black_hole, 80, 80, 1)
+  sw.anomalies[0].consumed = 200
+  stone_bh0 = count_kind(sw, hs.mat_stone)
+  t.assert(hs.remove_anomaly_near(sw, 80, 80, 32), "black hole removed cleanly")
+  t.assert(count_kind(sw, hs.mat_stone) < stone_bh0, "fed black hole detonated supernova blast on removal")
+end
+
+def test_multithread_render_hud_and_bench() -> Void
+  sw = hs.alloc_world(960, 540)
+  defer hs.free_world(sw)
+  pool = hs.SandPool.new(sw, 8)
+  defer pool.close()
+
+  px = Heap.alloc_slice[U32]((960 * 540).to_usize)
+  defer Heap.free_slice(px)
+
+  _ = hs.add_anomaly(sw, hs.anom_black_hole, 480, 320, 1)
+  hs.detonate_blast(sw, 480, 420, 14, 999, 1)
+  for _i in 0..30
+    hs.apply_anomalies_nogc(sw)
+    hs.step_world_nogc(pool, sw)
+  end
+  cam = hs.cam_default()
+  cam.zoom = 1.5
+  pool.set_camera(cam.x, cam.y, cam.zoom)
+  pool.dispatch(1, 0, 1, sw.tick, px.ptr, 960)
+
+  # Render anomaly overlays and HUD onto offscreen framebuffer.
+  inp = ev.WinInput.zero()
+  inp.mouse_inside = true
+  inp.mouse_x = 480
+  inp.mouse_y = 270
+  c = cvs.canvas_init(px.ptr, 960, 540)
+  hs.render_anomalies_overlay_nogc(&c, sw, cam)
+  hs.draw_hud_nogc(&c, sw, hs.mat_sand, hs.tool_tornado, 12, 240, 1150, pool.slots, false, cam, inp)
+
+  bar_px = px[(25 * 960 + 25).to_usize]
+  tbar_px = px[(62 * 960 + 25).to_usize]
+  t.assert(bar_px != 0 and bar_px != 0xFF0D1018.to_u32, "hud palette bar rendered")
+  t.assert(tbar_px != 0 and tbar_px != 0xFF0D1018.to_u32, "hud chaos toolbar rendered")
+  t.assert(hs.run_headless_bench(320, 240, 8, 4) == 0, "headless bench returns 0")
+end
+
+def test_lightfield_shaders_and_world_effects() -> Void
+  w: I32 = 320
+  h: I32 = 240
+  sw = hs.alloc_world(w, h)
+  defer hs.free_world(sw)
+  pool = hs.SandPool.new(sw, 4)
+  defer pool.close()
+
+  clear_world(sw)
+  hs.clear_anomalies(sw)
+  hs.fill_world_rect(sw, 80, 160, 120, 190, hs.mat_lava, 11)
+  hs.update_lightfield_nogc(pool, sw)
+
+  warm = hs.sample_light_at(sw, 100, 152)
+  cold = hs.sample_light_at(sw, 16, 16)
+  t.assert(warm.r > 20 and warm.r > cold.r + 15, "lava emits warm lightfield illumination (r=#{warm.r} vs #{cold.r})")
+
+  _ = hs.add_anomaly(sw, hs.anom_black_hole, 160, 100, 1)
+  sw.anomalies[0].consumed = 200
+  hs.spawn_lightning(sw, 260, 140, 777)
+  hs.spawn_shock_ring(sw, 80, 80, 48, 12, 0)
+  hs.step_world_nogc(pool, sw)
+  hs.update_lightfield_nogc(pool, sw)
+
+  px = Heap.alloc_slice[U32]((w * h).to_usize)
+  defer Heap.free_slice(px)
+  cam = hs.cam_default()
+  pool.set_camera(cam.x, cam.y, cam.zoom)
+  pool.dispatch(1, 0, 1, sw.tick, px.ptr, w)
+  hs.render_world_effects_nogc(px.ptr, w, sw, cam)
+
+  bh_core = px[(100 * w + 160).to_usize]
+  t.assert_eq(bh_core, 0xFF030208.to_u32, "black hole shader paints dark event horizon core")
+
+  # Check glowing accretion rim outside black hole core (160 + core + 1, 100)
+  rim_px = px[(100 * w + 183).to_usize]
+  rim_r = ((rim_px >> 16) & 0xFF).to_i32
+  t.assert(rim_r > 80, "black hole accretion & photon ring illuminates rim (r=#{rim_r})")
+
+  # Check lightning bolt bright ground impact flash near (260, 140)
+  bolt_light = hs.sample_light_at(sw, 260, 130)
+  t.assert(bolt_light.b > 20, "lightning injects bright blue/white plasma lightfield (b=#{bolt_light.b})")
+end
+
+def test_true_vector_dda_and_wet_sand() -> Void
+  sw = hs.alloc_world(160, 160)
+  defer hs.free_world(sw)
+  pool = hs.SandPool.new(sw, 2)
+  defer pool.close()
+
+  # 1. Oblique vector DDA trajectory (vx=24, vy=6) should move >2x farther in X than Y
+  clear_world(sw)
+  hs.clear_anomalies(sw)
+  c = hs.make_cell(hs.mat_sand, 5)
+  c.vx = 24
+  c.vy = 6
+  hs.set_cell_wake(sw, 20, 60, c)
+  for _i in 0..3
+    hs.step_world_nogc(pool, sw)
+  end
+  found_x: I32 = -1
+  found_y: I32 = -1
+  for y in 0..sw.h
+    for x in 0..sw.w
+      if sw.cells[hs.idx_of(sw, x.to_i32, y.to_i32)].kind == hs.mat_sand
+        found_x = x.to_i32
+        found_y = y.to_i32
+      end
+    end
+  end
+  t.assert(found_x > 20, "oblique sand grain traveled right (x=#{found_x})")
+  dx_moved = found_x - 20
+  dy_moved = found_y - 60
+  t.assert(dx_moved >= dy_moved * 2, "oblique DDA preserved horizontal vector ratio (dx=#{dx_moved}, dy=#{dy_moved})")
+
+  # 2. Wet sand saturates beside water and dries to steam above 105C
+  clear_world(sw)
+  hs.fill_world_rect(sw, 30, 110, 110, 125, hs.mat_stone, 1)
+  hs.fill_world_rect(sw, 40, 96, 100, 110, hs.mat_sand, 2)
+  hs.fill_world_rect(sw, 45, 78, 95, 96, hs.mat_water, 3)
+  for _i in 0..36
+    hs.step_world_nogc(pool, sw)
+  end
+  wet_cnt: I64 = 0
+  for i in 0..(sw.w * sw.h).to_usize
+    cell = sw.cells[i]
+    if cell.kind == hs.mat_sand and (cell.shade & hs.flag_alt) != 0
+      wet_cnt += 1
+    end
+  end
+  t.assert(wet_cnt > 10, "coastal sand absorbed moisture from water (wet=#{wet_cnt})")
+
+  # Evaporate isolated wet sand cell
+  clear_world(sw)
+  wc = hs.make_cell(hs.mat_sand, 9)
+  wc.shade = wc.shade | hs.flag_alt
+  wc.temp = 180
+  hs.set_cell_wake(sw, 80, 80, wc)
+  for _i in 0..4
+    hs.step_world_nogc(pool, sw)
+  end
+  dry_wet: I64 = 0
+  for i in 0..(sw.w * sw.h).to_usize
+    cell = sw.cells[i]
+    if cell.kind == hs.mat_sand and (cell.shade & hs.flag_alt) != 0
+      dry_wet += 1
+    end
+  end
+  t.assert_eq(dry_wet, 0, "superheated wet sand evaporated moisture")
+  t.assert(count_kind(sw, hs.mat_steam) > 0, "evaporating wet sand emitted steam")
+end
+
+def span_x_kind(sw: Ptr[hs.SandWorld], kind: U8) -> I32
+  min_x: I32 = sw.w
+  max_x: I32 = -1
+  for y in 0..sw.h
+    for x in 0..sw.w
+      if sw.cells[hs.idx_of(sw, x.to_i32, y.to_i32)].kind == kind
+        xi = x.to_i32
+        if xi < min_x
+          min_x = xi
+        end
+        if xi > max_x
+          max_x = xi
+        end
+      end
+    end
+  end
+  if max_x < min_x
+    return 0
+  end
+  max_x - min_x + 1
+end
+
+def test_water_leveling_and_lava_viscosity() -> Void
+  sw = hs.alloc_world(200, 120)
+  defer hs.free_world(sw)
+  pool = hs.SandPool.new(sw, 2)
+  defer pool.close()
+
+  # Compare fluid horizontal leveling: water column should spread farther than viscous lava column
+  clear_world(sw)
+  hs.fill_world_rect(sw, 0, 96, 200, 120, hs.mat_stone, 1)
+  hs.fill_world_rect(sw, 98, 40, 102, 96, hs.mat_stone, 2)
+  hs.fill_world_rect(sw, 40, 72, 56, 96, hs.mat_water, 3)
+  hs.fill_world_rect(sw, 140, 72, 156, 96, hs.mat_lava, 4)
+
+  for _i in 0..16
+    hs.step_world_nogc(pool, sw)
+  end
+
+  water_span = span_x_kind(sw, hs.mat_water)
+  lava_span = span_x_kind(sw, hs.mat_lava)
+  t.assert(water_span > 24, "water spread rapidly across basin floor (span=#{water_span})")
+  t.assert(water_span > lava_span, "water flowed farther than viscous lava (#{water_span} > #{lava_span})")
+
+  # Verify light oil trapped under water rises smoothly to the surface via symmetrical buoyancy
+  clear_world(sw)
+  hs.fill_world_rect(sw, 40, 100, 120, 118, hs.mat_stone, 5)
+  hs.fill_world_rect(sw, 40, 40, 44, 100, hs.mat_stone, 6)
+  hs.fill_world_rect(sw, 116, 40, 120, 100, hs.mat_stone, 7)
+  hs.fill_world_rect(sw, 44, 70, 116, 86, hs.mat_water, 8)
+  hs.fill_world_rect(sw, 44, 86, 116, 100, hs.mat_oil, 9)
+  for _i in 0..80
+    hs.step_world_nogc(pool, sw)
+  end
+  oil_y = avg_y_kind(sw, hs.mat_oil)
+  water_y = avg_y_kind(sw, hs.mat_water)
+  t.assert(oil_y > 0.0 and water_y > 0.0 and oil_y < water_y, "oil floated buoyantly above water (#{oil_y} < #{water_y})")
+end

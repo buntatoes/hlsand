@@ -1,0 +1,4714 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 buntatoes
+# hlsand — Multi-threaded Noita-style 2M-pixel falling-sand thermodynamics sandbox in H.
+
+import "std/args" as args
+import "std/cpu" as cpu
+import "std/env" as env
+import "std/math" as math
+import "std/str" as str
+import "std/sync" as sync
+import "std/thread" as thread
+import "std/time" as time
+import "hlwin/events" as ev
+import "hlwin/window" as win
+import "hlgraphics/color" as col
+import "hlgraphics/canvas" as cvs
+
+const version: String = "0.1.0"
+const chunk_sz: I32 = 32
+const border_guard: I32 = 6
+
+const mat_empty: U8 = 0
+const mat_sand: U8 = 1
+const mat_water: U8 = 2
+const mat_oil: U8 = 3
+const mat_fire: U8 = 4
+const mat_acid: U8 = 5
+const mat_smoke: U8 = 6
+const mat_powder: U8 = 7
+const mat_stone: U8 = 8
+const mat_wood: U8 = 9
+const mat_lava: U8 = 10
+const mat_steam: U8 = 11
+const mat_count: I32 = 12
+
+const flag_alt: U8 = 0x20
+const flag_plasma: U8 = 0x40
+const flag_spark: U8 = 0x80
+
+const light_shift: I32 = 4
+const light_tile: I32 = 16
+const ring_max: I32 = 16
+const bolt_max: I32 = 8
+
+const anom_max: I32 = 16
+const anom_none: U8 = 0
+const anom_tornado: U8 = 1
+const anom_vortex: U8 = 2
+const anom_black_hole: U8 = 3
+const anom_repulsor: U8 = 4
+
+const tool_paint: U8 = 0
+const tool_bomb: U8 = 1
+const tool_tornado: U8 = 2
+const tool_vortex: U8 = 3
+const tool_black_hole: U8 = 4
+const tool_repulsor: U8 = 5
+const tool_meteor: U8 = 6
+const tool_lightning: U8 = 7
+const tool_erupt: U8 = 8
+const tool_count: I32 = 9
+
+@[repr(C)]
+struct Cell
+  kind: U8
+  clock: U8
+  life: U8
+  shade: U8
+  temp: I16
+  vx: I8
+  vy: I8
+end
+
+@[repr(C)]
+struct Anomaly
+  kind: U8
+  spin: I8
+  pad0: U8
+  pad1: U8
+  x: I32
+  y: I32
+  base_x: I32
+  rad: I32
+  core: I32
+  consumed: U64
+end
+
+@[repr(C)]
+struct CameraState
+  x: F64
+  y: F64
+  zoom: F64
+end
+
+@[repr(C)]
+struct LightRGB
+  r: I32
+  g: I32
+  b: I32
+end
+
+@[repr(C)]
+struct ShockRing
+  active: U8
+  kind: U8
+  pad0: U16
+  x: I32
+  y: I32
+  rad: I32
+  max_rad: I32
+  life: I32
+  max_life: I32
+end
+
+@[repr(C)]
+struct BoltArc
+  active: U8
+  pad0: U8
+  pad1: U16
+  x0: I32
+  y0: I32
+  x1: I32
+  y1: I32
+  life: I32
+  max_life: I32
+  seed: U32
+end
+
+@[repr(C)]
+struct SandWorld
+  w: I32
+  h: I32
+  nx: I32
+  ny: I32
+  lw: I32
+  lh: I32
+  total_chunks: I32
+  anom_count: I32
+  world_seed: U32
+  cells: Slice[Cell]
+  dirty_cur: Slice[U8]
+  dirty_next: Slice[U8]
+  light_e: Slice[LightRGB]
+  light_tmp: Slice[LightRGB]
+  light_out: Slice[LightRGB]
+  anomalies: StaticArray[Anomaly, 16]
+  rings: StaticArray[ShockRing, 16]
+  bolts: StaticArray[BoltArc, 8]
+  tick: U32
+  active_cells: Usize
+end
+
+@[nogc]
+def iabs(v: I32) -> I32
+  if v < 0
+    return -v
+  end
+  v
+end
+
+@[nogc]
+def iclamp(v: I32, lo: I32, hi: I32) -> I32
+  if v < lo
+    return lo
+  elsif v > hi
+    return hi
+  end
+  v
+end
+
+@[nogc]
+def tri_wave(phase: I32, period: I32) -> I32
+  p = phase % period
+  if p < 0
+    p += period
+  end
+  half = period / 2
+  if p <= half
+    -100 + (p * 200) / half
+  else
+    100 - ((p - half) * 200) / half
+  end
+end
+
+@[nogc]
+def mat_density(k: U8) -> I32
+  match k
+  when 11
+    1
+  when 6
+    2
+  when 4
+    3
+  when 0
+    4
+  when 3
+    20
+  when 2
+    30
+  when 5
+    35
+  when 7
+    45
+  when 1
+    55
+  when 10
+    60
+  else
+    255
+  end
+end
+
+@[nogc]
+def mat_is_gas(k: U8) -> Bool
+  k == mat_smoke or k == mat_steam or k == mat_fire
+end
+
+@[nogc]
+def mat_is_liquid(k: U8) -> Bool
+  k == mat_water or k == mat_oil or k == mat_acid or k == mat_lava
+end
+
+@[nogc]
+def mat_is_powder(k: U8) -> Bool
+  k == mat_sand or k == mat_powder
+end
+
+@[nogc]
+def mat_default_temp(k: U8) -> I16
+  match k
+  when 4
+    760
+  when 10
+    1250
+  when 11
+    130
+  when 6
+    160
+  when 5
+    42
+  else
+    22
+  end
+end
+
+@[nogc]
+def mat_default_life(k: U8) -> U8
+  match k
+  when 4
+    38
+  when 5
+    200
+  when 6
+    210
+  when 11
+    180
+  else
+    0
+  end
+end
+
+@[nogc]
+def fast_hash(s: U32) -> U32
+  x = s ^ 0x9E3779B9.to_u32
+  x = (x ^ (x >> 16)) * 0x85EBCA6B.to_u32
+  x = (x ^ (x >> 13)) * 0xC2B2AE35.to_u32
+  x ^ (x >> 16)
+end
+
+@[nogc]
+def make_cell(k: U8, rng: U32) -> Cell
+  sh = (rng & 31).to_u8
+  if mat_is_liquid(k) and (rng & 32) != 0
+    sh = sh | flag_spark
+  end
+  Cell {
+    kind: k,
+    clock: 0,
+    life: mat_default_life(k),
+    shade: sh,
+    temp: mat_default_temp(k),
+    vx: 0,
+    vy: 0
+  }
+end
+
+@[nogc]
+def cell_rgb(c: Cell, tick: U32) -> U32
+  rng5 = (c.shade & 31).to_i32
+  sh = rng5 - 15
+  t = c.temp.to_i32
+  r: I32 = 13
+  g: I32 = 16
+  b: I32 = 24
+  match c.kind
+  when 0
+    if t > 50
+      hg = (t - 50) / 7
+      if hg > 110
+        hg = 110
+      end
+      r += hg
+      g += (hg * 2) / 5
+      b += hg / 10
+    end
+  when 1
+    if (c.shade & flag_alt) != 0
+      r = 166 + (sh / 2)
+      g = 128 + (sh / 2)
+      b = 68 + (sh / 3)
+    else
+      r = 228 + sh
+      g = 190 + sh
+      b = 114 + (sh / 2)
+    end
+  when 2
+    wv = ((tick.to_i32 + sh) & 7) - 3
+    r = 34 + wv
+    g = 128 + sh + wv * 2
+    b = 232 + (sh / 2)
+  when 3
+    r = 76 + sh
+    g = 62 + sh
+    b = 48 + (sh / 2)
+  when 4
+    if (c.shade & flag_plasma) != 0
+      if c.life > 12 or t > 1800
+        r = 236
+        g = 248
+        b = 255
+      else
+        r = 110 + c.life.to_i32 * 5
+        g = 195 + c.life.to_i32 * 3
+        b = 255
+      end
+    else
+      fl = ((c.life.to_i32 * 5 + sh) & 31)
+      if c.life > 40 or (c.shade & flag_spark) != 0
+        r = 255
+        g = 212 + (fl / 2)
+        b = 110 + (c.life.to_i32 / 2)
+      else
+        r = 255
+        g = 86 + (c.life.to_i32 * 3) + fl
+        b = 18 + (c.life.to_i32 / 2)
+      end
+    end
+  when 5
+    bub = ((tick.to_i32 + rng5) & 15)
+    r = 82 + bub * 2
+    g = 240 + (sh / 2)
+    b = 58 + bub
+  when 6
+    pr = c.life.to_i32
+    v = 48 + (pr / 3) + sh
+    r = v + (t / 28)
+    g = v
+    b = v + 6
+  when 7
+    r = 66 + (sh / 2)
+    g = 62 + (sh / 2)
+    b = 70 + (sh / 2)
+  when 8
+    if (c.shade & flag_alt) != 0
+      r = 56 + (sh / 2)
+      g = 52 + (sh / 2)
+      b = 64 + (sh / 2)
+    else
+      r = 98 + sh
+      g = 104 + sh
+      b = 116 + sh
+    end
+  when 9
+    if (c.shade & flag_alt) != 0
+      r = 54 + sh
+      g = 138 + sh
+      b = 62 + (sh / 2)
+    else
+      r = 134 + sh
+      g = 86 + (sh / 2)
+      b = 46 + (sh / 3)
+    end
+  when 10
+    pls = ((tick.to_i32 + rng5) & 15) * 3
+    r = 252
+    g = 76 + pls + (t / 35)
+    b = 14 + (sh / 2)
+  when 11
+    v = 196 + sh + (c.life.to_i32 / 12)
+    r = v
+    g = v + 8
+    b = v + 18
+  else
+  end
+  if c.kind != 0 and t > 200 and c.kind != mat_fire and c.kind != mat_lava
+    r += (t - 200) / 8
+    g += (t - 200) / 22
+  end
+  cr = math.clamp_i64(r.to_i64, 0, 255).to_u32
+  cg = math.clamp_i64(g.to_i64, 0, 255).to_u32
+  cb = math.clamp_i64(b.to_i64, 0, 255).to_u32
+  (0xFF.to_u32 << 24) | (cr << 16) | (cg << 8) | cb
+end
+
+@[nogc]
+def mark_dirty(sw: Ptr[SandWorld], x: I32, y: I32) -> Void
+  cx = x / chunk_sz
+  cy = y / chunk_sz
+  if cx < 0 or cy < 0 or cx >= sw.nx or cy >= sw.ny
+    return
+  end
+  sw.dirty_next[(cy * sw.nx + cx).to_usize] = 1
+  lx = x - cx * chunk_sz
+  ly = y - cy * chunk_sz
+  if lx < border_guard and cx > 0
+    sw.dirty_next[(cy * sw.nx + cx - 1).to_usize] = 1
+  elsif lx >= chunk_sz - border_guard and cx + 1 < sw.nx
+    sw.dirty_next[(cy * sw.nx + cx + 1).to_usize] = 1
+  end
+  if ly < border_guard and cy > 0
+    sw.dirty_next[((cy - 1) * sw.nx + cx).to_usize] = 1
+  elsif ly >= chunk_sz - border_guard and cy + 1 < sw.ny
+    sw.dirty_next[((cy + 1) * sw.nx + cx).to_usize] = 1
+  end
+end
+
+@[nogc]
+def wake_all_chunks(sw: Ptr[SandWorld]) -> Void
+  for i in 0..sw.total_chunks.to_usize
+    sw.dirty_cur[i] = 1
+    sw.dirty_next[i] = 1
+  end
+end
+
+@[nogc]
+def in_bounds(sw: Ptr[SandWorld], x: I32, y: I32) -> Bool
+  x >= 0 and y >= 0 and x < sw.w and y < sw.h
+end
+
+@[nogc]
+def idx_of(sw: Ptr[SandWorld], x: I32, y: I32) -> Usize
+  (y * sw.w + x).to_usize
+end
+
+@[nogc]
+def set_cell_wake(sw: Ptr[SandWorld], x: I32, y: I32, c: Cell) -> Void
+  if !in_bounds(sw, x, y)
+    return
+  end
+  sw.cells[idx_of(sw, x, y)] = c
+  mark_dirty(sw, x, y)
+end
+
+@[nogc]
+def swap_cells(sw: Ptr[SandWorld], x0: I32, y0: I32, x1: I32, y1: I32, par: U8) -> Void
+  i0 = idx_of(sw, x0, y0)
+  i1 = idx_of(sw, x1, y1)
+  a = sw.cells[i0]
+  b = sw.cells[i1]
+  a.clock = par
+  b.clock = par
+  sw.cells[i0] = b
+  sw.cells[i1] = a
+  mark_dirty(sw, x0, y0)
+  mark_dirty(sw, x1, y1)
+end
+
+@[nogc]
+def spawn_shock_ring(sw: Ptr[SandWorld], x: I32, y: I32, max_rad: I32, max_life: I32, kind: U8) -> Void
+  slot: I32 = -1
+  best_life: I32 = 999999
+  best_i: I32 = 0
+  for i in 0..ring_max.to_usize
+    if sw.rings[i].active == 0
+      slot = i.to_i32
+      break
+    end
+    if sw.rings[i].life < best_life
+      best_life = sw.rings[i].life
+      best_i = i.to_i32
+    end
+  end
+  if slot < 0
+    slot = best_i
+  end
+  sw.rings[slot.to_usize] = ShockRing {
+    active: 1,
+    kind: kind,
+    pad0: 0,
+    x: iclamp(x, 0, sw.w - 1),
+    y: iclamp(y, 0, sw.h - 1),
+    rad: 4,
+    max_rad: iclamp(max_rad, 16, 420),
+    life: iclamp(max_life, 4, 48),
+    max_life: iclamp(max_life, 4, 48)
+  }
+end
+
+@[nogc]
+def spawn_bolt_arc(sw: Ptr[SandWorld], x0: I32, y0: I32, x1: I32, y1: I32, max_life: I32, seed: U32) -> Void
+  slot: I32 = -1
+  best_life: I32 = 999999
+  best_i: I32 = 0
+  for i in 0..bolt_max.to_usize
+    if sw.bolts[i].active == 0
+      slot = i.to_i32
+      break
+    end
+    if sw.bolts[i].life < best_life
+      best_life = sw.bolts[i].life
+      best_i = i.to_i32
+    end
+  end
+  if slot < 0
+    slot = best_i
+  end
+  sw.bolts[slot.to_usize] = BoltArc {
+    active: 1,
+    pad0: 0,
+    pad1: 0,
+    x0: x0,
+    y0: y0,
+    x1: x1,
+    y1: y1,
+    life: iclamp(max_life, 4, 30),
+    max_life: iclamp(max_life, 4, 30),
+    seed: seed
+  }
+end
+
+@[nogc]
+def step_fx_nogc(sw: Ptr[SandWorld]) -> Void
+  for i in 0..ring_max.to_usize
+    if sw.rings[i].active != 0
+      r = sw.rings[i]
+      if r.life <= 1
+        sw.rings[i].active = 0
+      else
+        nl = r.life - 1
+        prog = r.max_life - nl
+        nrad = 4 + (prog * r.max_rad) / math.max_i64(r.max_life.to_i64, 1).to_i32
+        sw.rings[i].life = nl
+        sw.rings[i].rad = nrad
+      end
+    end
+  end
+  for i in 0..bolt_max.to_usize
+    if sw.bolts[i].active != 0
+      if sw.bolts[i].life <= 1
+        sw.bolts[i].active = 0
+      else
+        sw.bolts[i].life = sw.bolts[i].life - 1
+      end
+    end
+  end
+end
+
+@[nogc]
+def detonate_blast(sw: Ptr[SandWorld], cx: I32, cy: I32, rad: I32, rng_seed: U32, par: U8) -> Void
+  if rad >= 14
+    spawn_shock_ring(sw, cx, cy, iclamp(rad * 3 + 20, 36, 220), iclamp(8 + rad / 4, 9, 20), 0)
+  end
+  r2 = rad * rad
+  y0 = math.max_i64((cy - rad).to_i64, 1).to_i32
+  y1 = math.min_i64((cy + rad).to_i64, (sw.h - 2).to_i64).to_i32
+  x0 = math.max_i64((cx - rad).to_i64, 1).to_i32
+  x1 = math.min_i64((cx + rad).to_i64, (sw.w - 2).to_i64).to_i32
+  seed = rng_seed
+  y = y0
+  while y <= y1
+    dy = y - cy
+    x = x0
+    while x <= x1
+      dx = x - cx
+      d2 = dx * dx + dy * dy
+      if d2 <= r2
+        seed = fast_hash(seed ^ (x * 73856093 ^ y * 19349663).to_u32)
+        pidx = idx_of(sw, x, y)
+        tc = sw.cells[pidx]
+        if d2 * 4 <= r2
+          nc = make_cell(mat_fire, seed)
+          if (seed & 3) == 0
+            nc = make_cell(mat_smoke, seed)
+          elsif (seed & 7) == 1
+            nc.shade = nc.shade | flag_spark
+          elsif (seed & 15) == 2
+            nc.shade = nc.shade | flag_plasma
+          end
+          nc.temp = 1750
+          nc.life = 46 + (seed & 31).to_u8
+          nc.clock = par
+          nc.vx = math.clamp_i64((dx * 22 / rad).to_i64, -26, 26).to_i8
+          nc.vy = math.clamp_i64((dy * 22 / rad - 6).to_i64, -26, 22).to_i8
+          sw.cells[pidx] = nc
+        elsif tc.kind == mat_powder
+          nc = make_cell(mat_fire, seed)
+          nc.temp = 1550
+          nc.life = 56
+          nc.shade = nc.shade | flag_spark
+          nc.vx = math.clamp_i64((dx * 20 / rad).to_i64, -24, 24).to_i8
+          nc.vy = math.clamp_i64((dy * 20 / rad - 6).to_i64, -24, 20).to_i8
+          nc.clock = par
+          sw.cells[pidx] = nc
+        elsif tc.kind == mat_stone or tc.kind == mat_wood
+          if (seed & 7) < 6
+            if (seed & 7) == 0
+              tc.kind = mat_fire
+              tc.life = 62
+              tc.shade = tc.shade | flag_spark
+            elsif (seed & 7) == 1
+              tc.kind = mat_lava
+            elsif tc.kind == mat_stone and (seed & 3) == 2
+              tc.kind = mat_sand
+              tc.shade = tc.shade & (~flag_alt)
+            elsif tc.kind == mat_stone
+              tc.shade = tc.shade | flag_alt
+            end
+            tc.temp = tc.temp + 820
+            tc.vx = math.clamp_i64((dx * 24 / rad).to_i64, -28, 28).to_i8
+            tc.vy = math.clamp_i64((dy * 24 / rad - 9).to_i64, -28, 24).to_i8
+            tc.clock = par
+            sw.cells[pidx] = tc
+          end
+        elsif tc.kind == mat_empty
+          if (seed & 3) == 0
+            nc = make_cell(mat_smoke, seed)
+            nc.life = 230
+            nc.temp = 620
+            nc.vx = math.clamp_i64((dx * 18 / rad).to_i64, -24, 24).to_i8
+            nc.vy = math.clamp_i64((dy * 18 / rad - 5).to_i64, -24, 18).to_i8
+            nc.clock = par
+            sw.cells[pidx] = nc
+          end
+        else
+          tc.temp = tc.temp + 520
+          tc.vx = math.clamp_i64((dx * 22 / rad).to_i64, -28, 28).to_i8
+          tc.vy = math.clamp_i64((dy * 22 / rad - 7).to_i64, -28, 24).to_i8
+          tc.clock = par
+          sw.cells[pidx] = tc
+        end
+        mark_dirty(sw, x, y)
+      end
+      x += 1
+    end
+    y += 1
+  end
+end
+
+@[nogc]
+def step_ballistic(sw: Ptr[SandWorld], x: I32, y: I32, rng: U32, par: U8) -> Bool
+  cx = x
+  cy = y
+  p0 = idx_of(sw, cx, cy)
+  c = sw.cells[p0]
+  if c.vx == 0 and c.vy == 0
+    return false
+  end
+  vx = c.vx.to_i32
+  vy = c.vy.to_i32
+  ax = iabs(vx)
+  ay = iabs(vy)
+  dom = ax
+  if ay > dom
+    dom = ay
+  end
+  if dom == 0
+    return false
+  end
+  steps = iclamp((dom + 3) / 4, 1, 8)
+  sx: I32 = 0
+  if vx > 0
+    sx = 1
+  elsif vx < 0
+    sx = -1
+  end
+  sy: I32 = 0
+  if vy > 0
+    sy = 1
+  elsif vy < 0
+    sy = -1
+  end
+  ex = ((rng & 7).to_i32 * dom) >> 3
+  ey = (((rng >> 3) & 7).to_i32 * dom) >> 3
+  moved = false
+  si: I32 = 0
+  while si < steps
+    mx: I32 = 0
+    my: I32 = 0
+    ex += ax
+    if ex >= dom
+      ex -= dom
+      mx = sx
+    end
+    ey += ay
+    if ey >= dom
+      ey -= dom
+      my = sy
+    end
+    if mx == 0 and my == 0
+      si += 1
+      next
+    end
+    nx = cx + mx
+    ny = cy + my
+    if !in_bounds(sw, nx, ny)
+      c.vx = 0
+      c.vy = 0
+      c.clock = par
+      sw.cells[p0] = c
+      return true
+    end
+    h = rng * 1664525.to_u32 + 1013904223.to_u32 + si.to_u32
+    dst = sw.cells[idx_of(sw, nx, ny)]
+    can_pass = dst.kind == mat_empty or mat_is_gas(dst.kind) or (mat_is_liquid(dst.kind) and (mat_density(c.kind) > mat_density(dst.kind) or vy < -4 or iabs(vx) >= 6) and (h & 3) == 0)
+    if !can_pass and mx != 0 and my != 0
+      if in_bounds(sw, cx, cy + my)
+        dst_v = sw.cells[idx_of(sw, cx, cy + my)]
+        if dst_v.kind == mat_empty or mat_is_gas(dst_v.kind)
+          nx = cx
+          dst = dst_v
+          can_pass = true
+        end
+      end
+      if !can_pass and in_bounds(sw, cx + mx, cy)
+        dst_h = sw.cells[idx_of(sw, cx + mx, cy)]
+        if dst_h.kind == mat_empty or mat_is_gas(dst_h.kind)
+          ny = cy
+          dst = dst_h
+          can_pass = true
+        end
+      end
+    end
+    if can_pass
+      if mat_is_liquid(dst.kind)
+        if c.kind == mat_sand
+          c.shade = c.shade | flag_alt
+        end
+        vx = (vx * 3) / 4
+        vy = (vy * 3) / 4
+      end
+      c.clock = par
+      sw.cells[p0] = c
+      swap_cells(sw, cx, cy, nx, ny, par)
+      cx = nx
+      cy = ny
+      p0 = idx_of(sw, cx, cy)
+      c = sw.cells[p0]
+      moved = true
+    else
+      if c.kind == mat_powder and c.temp >= 140
+        if dst.vy < 10 and (dst.kind != mat_powder or dst.vx == 0)
+          detonate_blast(sw, cx, cy, 18, h, par)
+          return true
+        end
+        break
+      end
+      if !moved
+        c.vx = 0
+        c.vy = 0
+        c.clock = par
+        sw.cells[p0] = c
+        mark_dirty(sw, cx, cy)
+        return false
+      end
+      if dst.kind == mat_water and vy >= 7
+        sp_dir = ((h & 1).to_i32 * 2) - 1
+        if c.kind == mat_water
+          # Falling water converts vertical impact into smooth lateral surface waves
+          vx += sp_dir * iclamp(vy >> 1, 2, 6)
+          vy = 0
+        else
+          vx += sp_dir * (vy / 3)
+          vy = -(vy / 4)
+          np = idx_of(sw, nx, ny)
+          spl = sw.cells[np]
+          if spl.vx == 0 and spl.vy == 0 and iabs(vy) >= 2 and (h & 7) == 0
+            spl.vx = (sp_dir * 4).to_i8
+            spl.vy = -iclamp(iabs(vy) / 3 + 2, 2, 6).to_i8
+            sw.cells[np] = spl
+            mark_dirty(sw, nx, ny)
+          end
+        end
+      elsif vy > 14 and (dst.kind == mat_stone or dst.kind == mat_wood)
+        vx = vx / 2
+        vy = -(vy / 4)
+      else
+        vx = vx / 2
+        vy = vy / 2
+      end
+      break
+    end
+    si += 1
+  end
+
+  if moved
+    if !mat_is_gas(c.kind)
+      if c.kind == mat_lava
+        if vy < 12
+          vy += 1
+        end
+      elsif vy < 24
+        vy += 1
+      end
+    else
+      if (rng & 1) == 0 and vy > -8
+        vy -= 1
+      end
+    end
+    if (rng & 3) == 0
+      if vx > 0
+        vx -= 1
+      elsif vx < 0
+        vx += 1
+      end
+    end
+    if vx == 0 and vy == 0
+      if mat_is_gas(c.kind)
+        vy = -1
+      else
+        vy = 1
+      end
+    end
+    c.vx = iclamp(vx, -40, 40).to_i8
+    c.vy = iclamp(vy, -40, 40).to_i8
+    c.clock = par
+    sw.cells[p0] = c
+    mark_dirty(sw, cx, cy)
+    return true
+  end
+  false
+end
+
+@[nogc]
+def diffuse_cell_heat(sw: Ptr[SandWorld], x: I32, y: I32, c: Ptr[Cell]) -> Void
+  t0 = c.temp.to_i32
+  nt: I32 = t0
+  if x > 0 and x + 1 < sw.w and y > 0 and y + 1 < sw.h
+    w = sw.w
+    idx = y * w + x
+    sum_t = t0 * 4 + sw.cells[(idx - 1).to_usize].temp.to_i32 + sw.cells[(idx + 1).to_usize].temp.to_i32 + sw.cells[(idx - w).to_usize].temp.to_i32 + sw.cells[(idx + w).to_usize].temp.to_i32
+    nt = sum_t >> 3
+  else
+    sum_t = t0 * 4
+    n_cnt: I32 = 4
+    if x > 0
+      sum_t += sw.cells[idx_of(sw, x - 1, y)].temp.to_i32
+      n_cnt += 1
+    end
+    if x + 1 < sw.w
+      sum_t += sw.cells[idx_of(sw, x + 1, y)].temp.to_i32
+      n_cnt += 1
+    end
+    if y > 0
+      sum_t += sw.cells[idx_of(sw, x, y - 1)].temp.to_i32
+      n_cnt += 1
+    end
+    if y + 1 < sw.h
+      sum_t += sw.cells[idx_of(sw, x, y + 1)].temp.to_i32
+      n_cnt += 1
+    end
+    nt = sum_t / n_cnt
+  end
+  if c.kind == mat_fire
+    nt = math.max_i64(nt.to_i64 + 25, 620).to_i32
+  elsif c.kind == mat_lava
+    nt = math.max_i64(nt.to_i64 + 8, 960).to_i32
+  elsif nt > 24
+    nt -= 1
+  elsif nt < 20
+    nt += 1
+  end
+  c.temp = math.clamp_i64(nt.to_i64, -40, 2600).to_i16
+end
+
+@[nogc]
+def try_move_into(sw: Ptr[SandWorld], x0: I32, y0: I32, x1: I32, y1: I32, par: U8) -> Bool
+  if !in_bounds(sw, x1, y1)
+    return false
+  end
+  a = sw.cells[idx_of(sw, x0, y0)]
+  b = sw.cells[idx_of(sw, x1, y1)]
+  if b.kind == mat_stone or b.kind == mat_wood
+    return false
+  end
+  da = mat_density(a.kind)
+  db = mat_density(b.kind)
+  can_swap = da > db
+  if y1 < y0
+    if b.kind == mat_lava
+      return false
+    end
+    can_swap = da < db
+  end
+  if can_swap
+    swap_cells(sw, x0, y0, x1, y1, par)
+    return true
+  end
+  false
+end
+
+@[nogc]
+def try_gas_rise(sw: Ptr[SandWorld], x: I32, y: I32, dir: I32, par: U8, rng: U32) -> Bool
+  if try_move_into(sw, x, y, x, y - 1, par)
+    return true
+  end
+  if try_move_into(sw, x, y, x + dir, y - 1, par)
+    return true
+  end
+  if try_move_into(sw, x, y, x - dir, y - 1, par)
+    return true
+  end
+  # Pressurized gas spreads sideways aggressively when blocked above
+  spread = 1 + ((rng >> 2) & 3).to_i32
+  for s in 1..(spread + 1)
+    tx = x + dir * s
+    if in_bounds(sw, tx, y) and sw.cells[idx_of(sw, tx, y)].kind == mat_empty
+      swap_cells(sw, x, y, tx, y, par)
+      return true
+    end
+  end
+  false
+end
+
+@[nogc]
+def try_liquid_spread(sw: Ptr[SandWorld], x: I32, y: I32, flow: I32, dir: I32, k: U8, par: U8) -> Bool
+  da = mat_density(k)
+  best_x = x
+  d: I32 = 1
+  while d <= flow
+    tx = x + dir * d
+    if !in_bounds(sw, tx, y)
+      break
+    end
+    tc = sw.cells[idx_of(sw, tx, y)]
+    if tc.kind != mat_empty
+      if tc.kind == mat_stone or tc.kind == mat_wood or da <= mat_density(tc.kind)
+        break
+      end
+    end
+    best_x = tx
+    if y + 1 < sw.h
+      bk = sw.cells[idx_of(sw, tx, y + 1)].kind
+      if bk == mat_empty or (bk != mat_stone and bk != mat_wood and mat_density(bk) < da)
+        break
+      end
+    end
+    d += 1
+  end
+  if best_x != x
+    p0 = idx_of(sw, x, y)
+    c0 = sw.cells[p0]
+    if dir < 0
+      c0.shade = c0.shade | flag_spark
+    else
+      c0.shade = c0.shade & (~flag_spark)
+    end
+    sw.cells[p0] = c0
+    swap_cells(sw, x, y, best_x, y, par)
+    return true
+  end
+  false
+end
+
+@[nogc]
+def step_cell(sw: Ptr[SandWorld], x: I32, y: I32, par: U8, rng: U32) -> Void
+  p = idx_of(sw, x, y)
+  c = sw.cells[p]
+  if c.clock == par
+    return
+  end
+  if c.kind == mat_empty and c.temp <= 26
+    return
+  end
+  prev_t = c.temp
+  diffuse_cell_heat(sw, x, y, &c)
+  dt_c = c.temp.to_i32 - prev_t.to_i32
+  if (dt_c >= 2 or dt_c <= -2 or (c.temp >= 90 and c.kind != mat_stone and c.kind != mat_lava and c.kind != mat_empty)) and c.temp > 26
+    mark_dirty(sw, x, y)
+  end
+  c.clock = par
+  sw.cells[p] = c
+
+  k = c.kind
+  if k == mat_empty
+    return
+  end
+  if k == mat_stone and c.vx == 0 and c.vy == 0
+    return
+  end
+
+  # Chemistry & thermodynamics transitions
+  if k == mat_powder and c.temp >= 175 and c.vx == 0 and c.vy == 0
+    detonate_blast(sw, x, y, 11, rng, par)
+    return
+  elsif k == mat_oil and c.temp >= 185
+    c.kind = mat_fire
+    c.life = 55 + (rng & 31).to_u8
+    c.temp = 860
+    sw.cells[p] = c
+    mark_dirty(sw, x, y)
+    return
+  elsif k == mat_wood and c.temp >= 290
+    if (rng & 7) == 0
+      c.kind = mat_fire
+      c.life = 70 + (rng & 31).to_u8
+      c.temp = 820
+      sw.cells[p] = c
+      mark_dirty(sw, x, y)
+      return
+    end
+    mark_dirty(sw, x, y)
+  elsif k == mat_water and c.temp >= 105
+    c.kind = mat_steam
+    c.life = 170
+    c.temp = 135
+    sw.cells[p] = c
+    mark_dirty(sw, x, y)
+    return
+  elsif k == mat_steam and c.temp < 64 and (rng & 31) == 0
+    c.kind = mat_water
+    c.life = 0
+    c.temp = 52
+    c.vy = 2
+    sw.cells[p] = c
+    mark_dirty(sw, x, y)
+    return
+  elsif k == mat_steam and y < sw.h / 4 and c.temp > 22 and (rng & 3) == 0
+    c.temp = c.temp - 2
+    sw.cells[p] = c
+    mark_dirty(sw, x, y)
+  elsif k == mat_fire
+    if c.life <= 2
+      if (rng & 3) == 0 and (c.shade & flag_plasma) == 0
+        c.kind = mat_smoke
+        c.life = 175
+        c.temp = 190
+        c.shade = c.shade & 31.to_u8
+        c.vy = -3
+      else
+        c.kind = mat_empty
+        c.life = 0
+        c.shade = 0
+      end
+      sw.cells[p] = c
+      mark_dirty(sw, x, y)
+      return
+    end
+    c.life = c.life - 2
+    sw.cells[p] = c
+    mark_dirty(sw, x, y)
+  elsif k == mat_smoke or k == mat_steam
+    if c.life <= 1
+      c.kind = mat_empty
+      c.life = 0
+      sw.cells[p] = c
+      mark_dirty(sw, x, y)
+      return
+    end
+    c.life = c.life - 1
+    sw.cells[p] = c
+    mark_dirty(sw, x, y)
+  elsif k == mat_sand
+    if (c.shade & flag_alt) != 0 and c.temp >= 98
+      c.shade = c.shade & (~flag_alt)
+      sw.cells[p] = c
+      if y > 0 and sw.cells[idx_of(sw, x, y - 1)].kind == mat_empty
+        st = make_cell(mat_steam, rng)
+        st.vy = -3
+        set_cell_wake(sw, x, y - 1, st)
+      end
+    elsif (c.shade & flag_alt) == 0 and (rng & 15) == 0
+      wet = false
+      if y > 0 and sw.cells[idx_of(sw, x, y - 1)].kind == mat_water
+        wet = true
+      elsif x > 0 and sw.cells[idx_of(sw, x - 1, y)].kind == mat_water
+        wet = true
+      elsif x + 1 < sw.w and sw.cells[idx_of(sw, x + 1, y)].kind == mat_water
+        wet = true
+      end
+      if wet
+        c.shade = c.shade | flag_alt
+        sw.cells[p] = c
+        mark_dirty(sw, x, y)
+      end
+    end
+  end
+
+  if (k == mat_lava and (rng & 255) == 0) or (k == mat_fire and c.life > 46 and (rng & 127) == 0)
+    if y > 1 and sw.cells[idx_of(sw, x, y - 1)].kind == mat_empty
+      em = make_cell(mat_fire, rng ^ 77)
+      em.shade = (em.shade & 31.to_u8) | flag_spark
+      em.life = 32
+      em.temp = 1350
+      em.vx = (((rng >> 5) & 7).to_i32 - 3).to_i8
+      em.vy = -7
+      set_cell_wake(sw, x, y - 1, em)
+    end
+  end
+
+  if c.vx == 0 and c.vy == 0 and (mat_is_powder(k) or mat_is_liquid(k)) and y + 1 < sw.h
+    bk = sw.cells[idx_of(sw, x, y + 1)].kind
+    if bk == mat_empty
+      if k == mat_lava
+        c.vy = 2
+      else
+        c.vy = 4
+      end
+      sw.cells[p] = c
+    end
+  end
+
+  if (c.vx != 0 or c.vy != 0) and step_ballistic(sw, x, y, rng, par)
+    return
+  end
+
+  dir: I32 = 1
+  if (rng & 1) == 0
+    dir = -1
+  end
+
+  # Neighbor chemical interactions (Acid dissolution, Fire/Water steam, Lava quench)
+  if k == mat_acid or k == mat_fire or k == mat_lava
+    for ni in 0..4
+      nx = x
+      ny = y
+      if ni == 0
+        ny = y + 1
+      elsif ni == 1
+        nx = x + dir
+      elsif ni == 2
+        nx = x - dir
+      else
+        ny = y - 1
+      end
+      if !in_bounds(sw, nx, ny)
+        next
+      end
+      np = idx_of(sw, nx, ny)
+      nb = sw.cells[np]
+      if k == mat_acid and nb.kind == mat_lava
+        st = make_cell(mat_steam, rng)
+        st.temp = 260
+        st.vy = -5
+        st.clock = par
+        sw.cells[np] = st
+        sw.cells[p] = make_cell(mat_smoke, rng ^ 31)
+        mark_dirty(sw, x, y)
+        mark_dirty(sw, nx, ny)
+        return
+      elsif k == mat_acid and nb.kind != mat_empty and nb.kind != mat_acid and nb.kind != mat_steam and nb.kind != mat_smoke
+        chance: U32 = 7
+        if nb.kind == mat_stone
+          chance = 31
+        elsif nb.kind == mat_water
+          chance = 63
+        end
+        if (fast_hash(rng ^ ni.to_u32) & chance) == 0
+          nb = make_cell(mat_smoke, rng)
+          nb.temp = 125
+          nb.life = 95
+          nb.vy = -2
+          nb.clock = par
+          sw.cells[np] = nb
+          if c.life <= 16
+            sw.cells[p] = make_cell(mat_empty, rng)
+            mark_dirty(sw, x, y)
+            mark_dirty(sw, nx, ny)
+            return
+          end
+          c.life = c.life - 16
+          c.temp = c.temp + 35
+          sw.cells[p] = c
+          mark_dirty(sw, nx, ny)
+        end
+      elsif k == mat_fire and nb.kind == mat_water
+        c.kind = mat_steam
+        c.life = 140
+        c.temp = 120
+        c.shade = c.shade & 31.to_u8
+        c.vy = -3
+        sw.cells[p] = c
+        mark_dirty(sw, x, y)
+        return
+      elsif k == mat_lava and nb.kind == mat_water
+        st = make_cell(mat_steam, rng)
+        st.vy = -5
+        st.temp = 165
+        sw.cells[np] = st
+        c.temp = c.temp - 260
+        if c.temp < 820 or (rng & 7) == 0
+          c.kind = mat_stone
+          c.shade = (c.shade & 31.to_u8) | flag_alt
+          c.life = 0
+          c.temp = 300
+        end
+        sw.cells[p] = c
+        mark_dirty(sw, x, y)
+        mark_dirty(sw, nx, ny)
+        return
+      end
+    end
+  end
+
+  if mat_is_powder(k)
+    if try_move_into(sw, x, y, x, y + 1, par)
+      return
+    end
+    if k == mat_sand and (c.shade & flag_alt) != 0 and (rng & 1) == 1
+      return
+    end
+    if try_move_into(sw, x, y, x + dir, y + 1, par)
+      return
+    end
+    _ = try_move_into(sw, x, y, x - dir, y + 1, par)
+  elsif mat_is_liquid(k)
+    if y > 0
+      up_k = sw.cells[idx_of(sw, x, y - 1)].kind
+      if mat_is_liquid(up_k) and mat_density(k) < mat_density(up_k)
+        if try_move_into(sw, x, y, x, y - 1, par)
+          return
+        end
+      end
+    end
+    if try_move_into(sw, x, y, x, y + 1, par)
+      return
+    end
+    if k == mat_lava and (rng & 1) == 1
+      # Viscous magma settles slower along diagonal cliffs
+      return
+    end
+    fdir = dir
+    if (rng & 7) != 0
+      if (c.shade & flag_spark) != 0
+        fdir = -1
+      else
+        fdir = 1
+      end
+    end
+    if try_move_into(sw, x, y, x + fdir, y + 1, par)
+      return
+    end
+    if try_move_into(sw, x, y, x - fdir, y + 1, par)
+      return
+    end
+    flow: I32 = 8
+    if k == mat_oil
+      flow = 7
+    elsif k == mat_acid
+      flow = 6
+    elsif k == mat_lava
+      flow = 3
+    end
+    if try_liquid_spread(sw, x, y, flow, fdir, k, par)
+      return
+    end
+    _ = try_liquid_spread(sw, x, y, flow, -fdir, k, par)
+  elsif mat_is_gas(k)
+    _ = try_gas_rise(sw, x, y, dir, par, rng)
+  end
+end
+
+@[nogc]
+def step_chunk(sw: Ptr[SandWorld], cx: I32, cy: I32, par: U8, tick: U32) -> Usize
+  x0 = math.max_i64((cx * chunk_sz).to_i64, 0).to_i32
+  y0 = math.max_i64((cy * chunk_sz).to_i64, 0).to_i32
+  x1 = math.min_i64((x0 + chunk_sz).to_i64, sw.w.to_i64).to_i32
+  y1 = math.min_i64((y0 + chunk_sz).to_i64, sw.h.to_i64).to_i32
+  act: Usize = 0
+  w = sw.w
+  t_i = tick.to_i32
+  y = y1 - 1
+  while y >= y0
+    row_p = y * w
+    rev = ((t_i ^ y) & 1) == 1
+    if rev
+      x = x1 - 1
+      while x >= x0
+        c0 = sw.cells[(row_p + x).to_usize]
+        if c0.kind == mat_empty and c0.temp <= 26
+          x -= 1
+          next
+        end
+        if c0.kind != mat_empty
+          act += 1
+        end
+        step_cell(sw, x, y, par, fast_hash((x * 374761393 ^ y * 668265263 ^ t_i).to_u32))
+        x -= 1
+      end
+    else
+      x = x0
+      while x < x1
+        c0 = sw.cells[(row_p + x).to_usize]
+        if c0.kind == mat_empty and c0.temp <= 26
+          x += 1
+          next
+        end
+        if c0.kind != mat_empty
+          act += 1
+        end
+        step_cell(sw, x, y, par, fast_hash((x * 374761393 ^ y * 668265263 ^ t_i).to_u32))
+        x += 1
+      end
+    end
+    y -= 1
+  end
+  act
+end
+
+@[nogc]
+def emit_light_rows_nogc(sw: Ptr[SandWorld], ly0: I32, ly1: I32) -> Void
+  lw = sw.lw
+  lh = sw.lh
+  if lw <= 0 or lh <= 0
+    return
+  end
+  ly = ly0
+  while ly < ly1
+    yb = ly * light_tile
+    lx: I32 = 0
+    while lx < lw
+      xb = lx * light_tile
+      sr: I32 = 0
+      sg: I32 = 0
+      sb: I32 = 0
+      oy: I32 = 2
+      while oy < light_tile
+        wy = yb + oy
+        if wy < sw.h
+          row_off = wy * sw.w
+          ox: I32 = 2
+          while ox < light_tile
+            wx = xb + ox
+            if wx < sw.w
+              c = sw.cells[(row_off + wx).to_usize]
+              k = c.kind
+              if k == mat_fire
+                if (c.shade & flag_plasma) != 0
+                  sr += 200
+                  sg += 270
+                  sb += 360
+                elsif (c.shade & flag_spark) != 0
+                  sr += 320
+                  sg += 205
+                  sb += 72
+                else
+                  sr += 290
+                  sg += 140
+                  sb += 30
+                end
+              elsif k == mat_lava
+                sr += 275
+                sg += 92
+                sb += 18
+              elsif k == mat_acid
+                sr += 50
+                sg += 220
+                sb += 48
+              elsif k == mat_empty and c.temp > 68
+                dt = c.temp.to_i32 - 68
+                sr += iclamp(dt / 3, 0, 240)
+                sg += iclamp(dt / 6, 0, 130)
+                sb += iclamp(dt / 15, 0, 50)
+              elsif c.temp > 380
+                sr += 140
+                sg += 54
+                sb += 14
+              end
+            end
+            ox += 4
+          end
+        end
+        oy += 4
+      end
+      tidx = (ly * lw + lx).to_usize
+      prev = sw.light_out[tidx]
+      nr = iclamp(sr / 4 + (prev.r * 3) / 8, 0, 380)
+      ng = iclamp(sg / 4 + (prev.g * 3) / 8, 0, 380)
+      nb = iclamp(sb / 4 + (prev.b * 3) / 8, 0, 380)
+      sw.light_e[tidx] = LightRGB { r: nr, g: ng, b: nb }
+      lx += 1
+    end
+    ly += 1
+  end
+end
+
+@[nogc]
+def add_light_tile(sw: Ptr[SandWorld], lx: I32, ly: I32, dr: I32, dg: I32, db: I32) -> Void
+  if lx < 0 or ly < 0 or lx >= sw.lw or ly >= sw.lh
+    return
+  end
+  idx = (ly * sw.lw + lx).to_usize
+  cur = sw.light_e[idx]
+  cur.r = iclamp(cur.r + dr, 0, 420)
+  cur.g = iclamp(cur.g + dg, 0, 420)
+  cur.b = iclamp(cur.b + db, 0, 420)
+  sw.light_e[idx] = cur
+end
+
+@[nogc]
+def inject_fx_lights_nogc(sw: Ptr[SandWorld]) -> Void
+  for i in 0..sw.anom_count.to_usize
+    a = sw.anomalies[i]
+    alx = a.x >> light_shift
+    aly = a.y >> light_shift
+    ar: I32 = 0
+    ag: I32 = 0
+    ab: I32 = 0
+    if a.kind == anom_black_hole
+      ar = 260
+      ag = 120
+      ab = 250
+    elsif a.kind == anom_vortex
+      ar = 55
+      ag = 225
+      ab = 220
+    elsif a.kind == anom_repulsor
+      ar = 85
+      ag = 185
+      ab = 260
+    elsif a.kind == anom_tornado
+      ar = 85
+      ag = 125
+      ab = 160
+    end
+    dy: I32 = -2
+    while dy <= 2
+      dx: I32 = -2
+      while dx <= 2
+        wgt = 5 - iabs(dx) - iabs(dy)
+        if wgt > 0
+          add_light_tile(sw, alx + dx, aly + dy, (ar * wgt) / 8, (ag * wgt) / 8, (ab * wgt) / 8)
+        end
+        dx += 1
+      end
+      dy += 1
+    end
+  end
+  for i in 0..ring_max.to_usize
+    r = sw.rings[i]
+    if r.active != 0
+      fade = (r.life * 256) / math.max_i64(r.max_life.to_i64, 1).to_i32
+      rr: I32 = 260
+      rg: I32 = 165
+      rb: I32 = 64
+      if r.kind == 1
+        rr = 240
+        rg = 140
+        rb = 285
+      elsif r.kind == 2
+        rr = 140
+        rg = 230
+        rb = 310
+      end
+      rlx = r.x >> light_shift
+      rly = r.y >> light_shift
+      tr = math.max_i64((r.rad >> light_shift).to_i64, 1).to_i32
+      ty = -tr
+      while ty <= tr
+        tx = -tr
+        while tx <= tr
+          d = iabs(iabs(tx) + iabs(ty) - tr)
+          if d <= 1
+            add_light_tile(sw, rlx + tx, rly + ty, (rr * fade) >> 9, (rg * fade) >> 9, (rb * fade) >> 9)
+          end
+          tx += 1
+        end
+        ty += 1
+      end
+    end
+  end
+  for i in 0..bolt_max.to_usize
+    bt = sw.bolts[i]
+    if bt.active != 0
+      fade = (bt.life * 256) / math.max_i64(bt.max_life.to_i64, 1).to_i32
+      for si in 0..10
+        lx = (bt.x0 + ((bt.x1 - bt.x0) * si.to_i32) / 9) >> light_shift
+        ly = (bt.y0 + ((bt.y1 - bt.y0) * si.to_i32) / 9) >> light_shift
+        add_light_tile(sw, lx, ly, (220 * fade) >> 8, (255 * fade) >> 8, (300 * fade) >> 8)
+      end
+    end
+  end
+end
+
+@[nogc]
+def blur_lightfield_nogc(sw: Ptr[SandWorld]) -> Void
+  lw = sw.lw
+  lh = sw.lh
+  if lw <= 0 or lh <= 0
+    return
+  end
+  # Pass 1: Horizontal 5-tap (1,2,2,2,1)>>3
+  ly: I32 = 0
+  while ly < lh
+    row = ly * lw
+    lx: I32 = 0
+    while lx < lw
+      v0 = sw.light_e[(row + iclamp(lx - 2, 0, lw - 1)).to_usize]
+      v1 = sw.light_e[(row + iclamp(lx - 1, 0, lw - 1)).to_usize]
+      v2 = sw.light_e[(row + lx).to_usize]
+      v3 = sw.light_e[(row + iclamp(lx + 1, 0, lw - 1)).to_usize]
+      v4 = sw.light_e[(row + iclamp(lx + 2, 0, lw - 1)).to_usize]
+      sw.light_tmp[(row + lx).to_usize] = LightRGB {
+        r: (v0.r + (v1.r + v2.r + v3.r) * 2 + v4.r) >> 3,
+        g: (v0.g + (v1.g + v2.g + v3.g) * 2 + v4.g) >> 3,
+        b: (v0.b + (v1.b + v2.b + v3.b) * 2 + v4.b) >> 3
+      }
+      lx += 1
+    end
+    ly += 1
+  end
+  # Pass 2: Vertical 5-tap (1,2,2,2,1)>>3
+  ly = 0
+  while ly < lh
+    row = ly * lw
+    lym2 = iclamp(ly - 2, 0, lh - 1) * lw
+    lym1 = iclamp(ly - 1, 0, lh - 1) * lw
+    lyp1 = iclamp(ly + 1, 0, lh - 1) * lw
+    lyp2 = iclamp(ly + 2, 0, lh - 1) * lw
+    lx: I32 = 0
+    while lx < lw
+      v0 = sw.light_tmp[(lym2 + lx).to_usize]
+      v1 = sw.light_tmp[(lym1 + lx).to_usize]
+      v2 = sw.light_tmp[(row + lx).to_usize]
+      v3 = sw.light_tmp[(lyp1 + lx).to_usize]
+      v4 = sw.light_tmp[(lyp2 + lx).to_usize]
+      sw.light_out[(row + lx).to_usize] = LightRGB {
+        r: iclamp((v0.r + (v1.r + v2.r + v3.r) * 2 + v4.r) >> 3, 0, 260),
+        g: iclamp((v0.g + (v1.g + v2.g + v3.g) * 2 + v4.g) >> 3, 0, 260),
+        b: iclamp((v0.b + (v1.b + v2.b + v3.b) * 2 + v4.b) >> 3, 0, 260)
+      }
+      lx += 1
+    end
+    ly += 1
+  end
+end
+
+@[nogc]
+def sample_light_at(sw: Ptr[SandWorld], wx: I32, wy: I32) -> LightRGB
+  lw = sw.lw
+  lh = sw.lh
+  if lw <= 0 or lh <= 0
+    return LightRGB.zero()
+  end
+  tx = wx >> light_shift
+  ty = wy >> light_shift
+  fx = wx & (light_tile - 1)
+  fy = wy & (light_tile - 1)
+  lx0 = iclamp(tx, 0, lw - 1)
+  lx1 = iclamp(tx + 1, 0, lw - 1)
+  ly0 = iclamp(ty, 0, lh - 1)
+  ly1 = iclamp(ty + 1, 0, lh - 1)
+  c00 = sw.light_out[(ly0 * lw + lx0).to_usize]
+  c10 = sw.light_out[(ly0 * lw + lx1).to_usize]
+  c01 = sw.light_out[(ly1 * lw + lx0).to_usize]
+  c11 = sw.light_out[(ly1 * lw + lx1).to_usize]
+  w00 = (light_tile - fx) * (light_tile - fy)
+  w10 = fx * (light_tile - fy)
+  w01 = (light_tile - fx) * fy
+  w11 = fx * fy
+  LightRGB {
+    r: (c00.r * w00 + c10.r * w10 + c01.r * w01 + c11.r * w11) >> 8,
+    g: (c00.g * w00 + c10.g * w10 + c01.g * w01 + c11.g * w11) >> 8,
+    b: (c00.b * w00 + c10.b * w10 + c01.b * w01 + c11.b * w11) >> 8
+  }
+end
+
+@[nogc]
+def row_sky_color(wy: I32, h: I32) -> LightRGB
+  hp = (wy * 256) / math.max_i64(h.to_i64, 1).to_i32
+  if hp < 110
+    t = (hp * 256) / 110
+    r = 7 + ((t * 11) >> 8)
+    g = 11 + ((t * 14) >> 8)
+    b = 26 + ((t * 19) >> 8)
+    return LightRGB { r: r, g: g, b: b }
+  elsif hp < 206
+    k = 256 - ((hp - 110) * 256) / 96
+    ease = (k * k) >> 8
+    r = 9 + ((ease * 9) >> 8)
+    g = 11 + ((ease * 14) >> 8)
+    b = 17 + ((ease * 28) >> 8)
+    return LightRGB { r: r, g: g, b: b }
+  end
+  LightRGB { r: 9, g: 11, b: 17 }
+end
+
+@[nogc]
+def smooth_blob_noise(x: I32, y: I32, seed: U32) -> I32
+  gx = x >> 3
+  gy = y >> 3
+  fx = x & 7
+  fy = y & 7
+  h00 = ((((gx * 73856093 ^ gy * 19349663).to_u32 ^ seed) * 0x27D4EB2D.to_u32) >> 24).to_i32
+  h10 = (((((gx + 1) * 73856093 ^ gy * 19349663).to_u32 ^ seed) * 0x27D4EB2D.to_u32) >> 24).to_i32
+  h01 = ((((gx * 73856093 ^ (gy + 1) * 19349663).to_u32 ^ seed) * 0x27D4EB2D.to_u32) >> 24).to_i32
+  h11 = (((((gx + 1) * 73856093 ^ (gy + 1) * 19349663).to_u32 ^ seed) * 0x27D4EB2D.to_u32) >> 24).to_i32
+  a = h00 + (((h10 - h00) * fx) >> 3)
+  b = h01 + (((h11 - h01) * fx) >> 3)
+  a + (((b - a) * fy) >> 3)
+end
+
+@[nogc]
+def shade_world_pixel(sw: Ptr[SandWorld], x: I32, y: I32, lr: I32, lg: I32, lb: I32, sky_r: I32, sky_g: I32, sky_b: I32, tick: U32) -> U32
+  idx = (y * sw.w + x).to_usize
+  c = sw.cells[idx]
+  k = c.kind
+  t = c.temp.to_i32
+  if k == mat_empty
+    r = sky_r
+    g = sky_g
+    b = sky_b
+    if y < ((sw.h * 122) >> 8)
+      sh_p = (x * 73856093 ^ y * 19349663).to_u32
+      if (sh_p & 2047) == 0
+        tw = 68 + (((tick.to_i32 >> 2) + ((sh_p >> 11) & 63).to_i32) & 63)
+        r += tw
+        g += tw + 8
+        b += tw + 26
+      end
+    end
+    if t > 55
+      hg = iclamp((t - 55) >> 3, 0, 150)
+      r += hg
+      g += (hg * 3) >> 3
+      b += hg >> 3
+    end
+    r += lr
+    g += lg
+    b += lb
+    cr = iclamp(r, 0, 255).to_u32
+    cg = iclamp(g, 0, 255).to_u32
+    cb = iclamp(b, 0, 255).to_u32
+    return (0xFF.to_u32 << 24) | (cr << 16) | (cg << 8) | cb
+  end
+
+  rng5 = (c.shade & 31).to_i32
+  sh = rng5 - 15
+
+  r: I32 = 13
+  g: I32 = 16
+  b: I32 = 24
+  match k
+  when 1
+    above_k: U8 = mat_empty
+    if y > 0
+      above_k = sw.cells[idx - sw.w.to_usize].kind
+    end
+    above_open = above_k == mat_empty or mat_is_gas(above_k)
+    dune = (((y + ((x >> 4) & 3) * 2) >> 2) ^ (x >> 5)) & 3
+    if (c.shade & flag_alt) != 0
+      r = 162 + (sh >> 1) + dune * 3
+      g = 122 + (sh >> 1) + dune * 2
+      b = 62 + (sh / 3)
+    else
+      r = 224 + sh + dune * 4
+      g = 186 + sh + dune * 3
+      b = 108 + (sh >> 1) + dune * 2
+      if (rng5 & 15) == 0
+        r += 16
+        g += 14
+        b += 10
+      end
+    end
+    if above_open
+      r += 18
+      g += 14
+      b += 8
+    elsif above_k == mat_water
+      b += 16
+      if (((x + y * 2 + (tick.to_i32 >> 1)) & 15) == 0)
+        r += 20
+        g += 28
+        b += 32
+      end
+    end
+    r += lr >> 1
+    g += lg >> 1
+    b += lb >> 1
+  when 2
+    above_k: U8 = mat_empty
+    if y > 0
+      above_k = sw.cells[idx - sw.w.to_usize].kind
+    end
+    above_open = above_k == mat_empty or mat_is_gas(above_k)
+    t_w = (tick >> 1).to_i32
+    caustic = smooth_blob_noise(x + t_w, y * 2 - (t_w >> 1), 0x4E8A9C13.to_u32)
+    wv = (caustic - 128) >> 3
+    r = 22 + (wv >> 2)
+    g = 112 + (sh >> 2) + wv
+    b = 224 + (sh >> 2) + (wv >> 1)
+    if above_open
+      foam = smooth_blob_noise(x * 2 + tick.to_i32, y, 0x7B31249D.to_u32)
+      if foam > 186
+        r = 185
+        g = 238
+        b = 255
+      else
+        r += 54
+        g += 66
+        b += 28
+      end
+    elsif caustic > 218
+      r += 24
+      g += 36
+      b += 28
+    end
+    r += (lr * 3) >> 2
+    g += (lg * 3) >> 2
+    b += (lb * 3) >> 2
+  when 3
+    above_k: U8 = mat_empty
+    if y > 0
+      above_k = sw.cells[idx - sw.w.to_usize].kind
+    end
+    above_open = above_k == mat_empty or mat_is_gas(above_k)
+    r = 64 + sh
+    g = 54 + sh
+    b = 44 + (sh >> 1)
+    if above_open
+      ir = ((x >> 1) + tick.to_i32) & 31
+      r += 34 + (tri_wave(ir, 32) >> 2)
+      g += 26 + (tri_wave(ir + 10, 32) >> 2)
+      b += 48 + (tri_wave(ir + 20, 32) / 3)
+    end
+    r += (lr * 2) / 3
+    g += (lg * 2) / 3
+    b += (lb * 2) / 3
+  when 4
+    if (c.shade & flag_plasma) != 0
+      if c.life > 12 or t > 1850
+        r = 236
+        g = 248
+        b = 255
+      else
+        r = 105 + c.life.to_i32 * 5
+        g = 195 + c.life.to_i32 * 3
+        b = 255
+      end
+    else
+      fl = ((c.life.to_i32 * 5 + sh) & 31)
+      if c.life > 38 or (c.shade & flag_spark) != 0
+        r = 255
+        g = 222 + (fl >> 1)
+        b = 122 + (c.life.to_i32 >> 1)
+      elsif c.life > 16
+        r = 255
+        g = 112 + c.life.to_i32 * 2 + fl
+        b = 20 + (c.life.to_i32 >> 1)
+      else
+        r = 225 + fl
+        g = 46 + c.life.to_i32 * 3
+        b = 12
+      end
+    end
+    r += lr / 3
+    g += lg / 3
+    b += lb / 3
+  when 5
+    above_k: U8 = mat_empty
+    if y > 0
+      above_k = sw.cells[idx - sw.w.to_usize].kind
+    end
+    above_open = above_k == mat_empty or mat_is_gas(above_k)
+    bub = ((tick.to_i32 + rng5) & 15)
+    r = 68 + bub * 2
+    g = 232 + (sh >> 1)
+    b = 52 + bub
+    if (((x * 7) ^ (y * 13 + tick.to_i32)) & 31) == 0
+      r = 200
+      g = 255
+      b = 128
+    elsif above_open
+      r = 158
+      g = 255
+      b = 92
+    end
+    r += lr / 3
+    g += lg / 3
+    b += lb / 3
+  when 6
+    bg_r = sky_r + lr
+    bg_g = sky_g + lg
+    bg_b = sky_b + lb
+    pr = c.life.to_i32
+    alpha = iclamp(48 + ((pr * 195) >> 8), 40, 212)
+    sr = 44 + sh + ((lr * 5) >> 3) + (t >> 5)
+    sg = 46 + sh + ((lg * 5) >> 3) + (t >> 6)
+    sb = 52 + sh + ((lb * 5) >> 3)
+    r = (bg_r * (256 - alpha) + sr * alpha) >> 8
+    g = (bg_g * (256 - alpha) + sg * alpha) >> 8
+    b = (bg_b * (256 - alpha) + sb * alpha) >> 8
+  when 7
+    r = 58 + (sh >> 1)
+    g = 54 + (sh >> 1)
+    b = 66 + (sh >> 1)
+    if (rng5 & 15) == 0
+      r += 22
+      g += 16
+      b -= 6
+    end
+    r += lr >> 1
+    g += lg >> 1
+    b += lb >> 1
+  when 8
+    if (c.shade & flag_alt) != 0
+      r = 46 + (sh >> 1)
+      g = 44 + (sh >> 1)
+      b = 54 + (sh >> 1)
+    else
+      above_k: U8 = mat_empty
+      if y > 0
+        above_k = sw.cells[idx - sw.w.to_usize].kind
+      end
+      below_k: U8 = mat_stone
+      if y + 1 < sw.h
+        below_k = sw.cells[idx + sw.w.to_usize].kind
+      end
+      above_open = above_k == mat_empty or mat_is_gas(above_k)
+      strata = (((y + ((x >> 4) & 3) * 2) >> 3) & 7)
+      depth_dim = iclamp((y - (sw.h >> 1)) >> 5, 0, 24)
+      r = 84 + sh - depth_dim
+      g = 90 + sh - depth_dim
+      b = 104 + sh - depth_dim
+      if strata < 2
+        r -= 8
+        g -= 6
+        b += 6
+      elsif strata >= 5
+        r += 10
+        g += 6
+        b -= 4
+      end
+      if above_open and y < ((sw.h * 168) >> 8) and t < 65
+        r = 86 + (sh >> 1)
+        g = 124 + (sh >> 1)
+        b = 76 + (sh / 3)
+      elsif above_open
+        r += 24
+        g += 24
+        b += 26
+      elsif above_k == mat_water
+        b += 18
+        if (((x + y * 2 + (tick.to_i32 >> 1)) & 15) == 0)
+          r += 16
+          g += 24
+          b += 30
+        end
+      end
+      if below_k == mat_empty
+        r -= 16
+        g -= 16
+        b -= 18
+      end
+    end
+    r += (lr * 5) >> 3
+    g += (lg * 5) >> 3
+    b += (lb * 5) >> 3
+  when 9
+    above_k: U8 = mat_empty
+    if y > 0
+      above_k = sw.cells[idx - sw.w.to_usize].kind
+    end
+    above_open = above_k == mat_empty or mat_is_gas(above_k)
+    if (c.shade & flag_alt) != 0
+      leaf = (((x >> 2) ^ (y >> 2)) + rng5) & 7
+      r = 38 + leaf * 3 + (sh >> 1)
+      g = 114 + leaf * 5 + (sh >> 1)
+      b = 46 + leaf * 2
+      if above_open
+        r += 26
+        g += 32
+        b += 12
+      end
+    else
+      grain = (((x + (rng5 & 3)) & 3) * 6) - 9
+      r = 126 + sh + grain
+      g = 80 + (sh >> 1) + ((grain * 2) / 3)
+      b = 44 + (sh / 3)
+      if above_open
+        r += 14
+        g += 12
+        b += 6
+      end
+    end
+    r += lr >> 1
+    g += lg >> 1
+    b += lb >> 1
+  when 10
+    above_k: U8 = mat_empty
+    if y > 0
+      above_k = sw.cells[idx - sw.w.to_usize].kind
+    end
+    above_open = above_k == mat_empty or mat_is_gas(above_k)
+    t_s = (tick >> 2).to_i32
+    b1 = smooth_blob_noise(x + t_s, y - (t_s >> 1), 0x1A2B3C4D.to_u32)
+    b2 = smooth_blob_noise(x - (t_s >> 1), y + t_s, 0x5E6F7A8B.to_u32)
+    flow_w = (b1 + b2) >> 1
+    if (above_open or above_k == mat_stone) and c.vx == 0 and c.vy == 0 and flow_w < 92 and t < 1500
+      r = 84 + (sh >> 2)
+      g = 24
+      b = 14
+    elsif flow_w >= 176 or t > 1650 or c.vx != 0 or c.vy != 0
+      r = 255
+      g = iclamp(192 + ((flow_w - 150) >> 1), 160, 238)
+      b = iclamp(70 + ((flow_w - 150) >> 1), 36, 148)
+    else
+      hm = iclamp(flow_w - 75, 0, 120)
+      r = 216 + (hm >> 2)
+      g = 52 + hm + (sh >> 2)
+      b = 10 + (hm >> 3)
+    end
+  when 11
+    bg_r = sky_r + lr
+    bg_g = sky_g + lg
+    bg_b = sky_b + lb
+    alpha = iclamp(36 + ((c.life.to_i32 * 184) >> 8), 32, 170)
+    vr = 205 + sh + ((lr * 3) >> 3)
+    vg = 216 + sh + ((lg * 3) >> 3)
+    vb = 228 + sh + ((lb * 3) >> 3)
+    r = (bg_r * (256 - alpha) + vr * alpha) >> 8
+    g = (bg_g * (256 - alpha) + vg * alpha) >> 8
+    b = (bg_b * (256 - alpha) + vb * alpha) >> 8
+  else
+  end
+  if t > 190 and k != mat_fire and k != mat_lava and k != mat_smoke and k != mat_steam
+    r += (t - 190) / 7
+    g += (t - 190) / 20
+  end
+  cr = iclamp(r, 0, 255).to_u32
+  cg = iclamp(g, 0, 255).to_u32
+  cb = iclamp(b, 0, 255).to_u32
+  (0xFF.to_u32 << 24) | (cr << 16) | (cg << 8) | cb
+end
+
+@[nogc]
+def render_rows(sw: Ptr[SandWorld], px: Ptr[U32], stride: I32, y0: I32, y1: I32, tick: U32) -> Void
+  has_light = sw.lw > 0 and sw.lh > 0
+  lw = sw.lw
+  max_lx = lw - 1
+  max_ly = sw.lh - 1
+  star_max_y = (sw.h * 122) >> 8
+  tw_base = (tick >> 2).to_i32
+  y = y0
+  while y < y1
+    sky = row_sky_color(y, sw.h)
+    row_c = y * sw.w
+    row_p = y * stride
+    star_row = y < star_max_y
+    if !has_light
+      x: I32 = 0
+      while x < sw.w
+        px[(row_p + x).to_usize] = shade_world_pixel(sw, x, y, 0, 0, 0, sky.r, sky.g, sky.b, tick)
+        x += 1
+      end
+      y += 1
+      next
+    end
+    ty = y >> light_shift
+    fy = y & (light_tile - 1)
+    inv_fy = light_tile - fy
+    ly0 = iclamp(ty, 0, max_ly)
+    ly1 = iclamp(ty + 1, 0, max_ly)
+    x: I32 = 0
+    while x < sw.w
+      tx = x >> light_shift
+      lx0 = iclamp(tx, 0, max_lx)
+      lx1 = iclamp(tx + 1, 0, max_lx)
+      c00 = sw.light_out[(ly0 * lw + lx0).to_usize]
+      c10 = sw.light_out[(ly0 * lw + lx1).to_usize]
+      c01 = sw.light_out[(ly1 * lw + lx0).to_usize]
+      c11 = sw.light_out[(ly1 * lw + lx1).to_usize]
+      l0r = (c00.r * inv_fy + c01.r * fy) >> light_shift
+      l0g = (c00.g * inv_fy + c01.g * fy) >> light_shift
+      l0b = (c00.b * inv_fy + c01.b * fy) >> light_shift
+      l1r = (c10.r * inv_fy + c11.r * fy) >> light_shift
+      l1g = (c10.g * inv_fy + c11.g * fy) >> light_shift
+      l1b = (c10.b * inv_fy + c11.b * fy) >> light_shift
+      dr = l1r - l0r
+      dg = l1g - l0g
+      db = l1b - l0b
+      lr_fp = l0r << light_shift
+      lg_fp = l0g << light_shift
+      lb_fp = l0b << light_shift
+      span_end = x + light_tile
+      if span_end > sw.w
+        span_end = sw.w
+      end
+      while x < span_end
+        lr = lr_fp >> light_shift
+        lg = lg_fp >> light_shift
+        lb = lb_fp >> light_shift
+        c0 = sw.cells[(row_c + x).to_usize]
+        if c0.kind == mat_empty and c0.temp <= 55
+          er = sky.r + lr
+          eg = sky.g + lg
+          eb = sky.b + lb
+          if star_row
+            sh_p = (x * 73856093 ^ y * 19349663).to_u32
+            if (sh_p & 2047) == 0
+              tw = 68 + ((tw_base + ((sh_p >> 11) & 63).to_i32) & 63)
+              er += tw
+              eg += tw + 8
+              eb += tw + 26
+            end
+          end
+          cr = iclamp(er, 0, 255).to_u32
+          cg = iclamp(eg, 0, 255).to_u32
+          cb = iclamp(eb, 0, 255).to_u32
+          px[(row_p + x).to_usize] = (0xFF.to_u32 << 24) | (cr << 16) | (cg << 8) | cb
+        else
+          px[(row_p + x).to_usize] = shade_world_pixel(sw, x, y, lr, lg, lb, sky.r, sky.g, sky.b, tick)
+        end
+        lr_fp += dr
+        lg_fp += dg
+        lb_fp += db
+        x += 1
+      end
+    end
+    y += 1
+  end
+end
+
+@[nogc]
+def render_rows_zoom(sw: Ptr[SandWorld], px: Ptr[U32], stride: I32, y0: I32, y1: I32, tick: U32, cam_x: F64, cam_y: F64, zoom: F64) -> Void
+  inv_fp: I64 = (65536.0 / zoom).to_i64
+  cx_fp: I64 = (cam_x * 65536.0).to_i64
+  cy_fp: I64 = (cam_y * 65536.0).to_i64
+  max_wx = sw.w - 1
+  max_wy = sw.h - 1
+  y = y0
+  while y < y1
+    wy = iclamp(((cy_fp + y.to_i64 * inv_fp) >> 16).to_i32, 0, max_wy)
+    sky = row_sky_color(wy, sw.h)
+    row_p = y * stride
+    wx_fp = cx_fp
+    x: I32 = 0
+    while x < sw.w
+      wx = iclamp((wx_fp >> 16).to_i32, 0, max_wx)
+      lt = sample_light_at(sw, wx, wy)
+      px[(row_p + x).to_usize] = shade_world_pixel(sw, wx, wy, lt.r, lt.g, lt.b, sky.r, sky.g, sky.b, tick)
+      wx_fp += inv_fp
+      x += 1
+    end
+    y += 1
+  end
+end
+
+# --- Camera & Force Fields (Tornado / Vortex / Black Hole / Repulsor) ---
+
+@[nogc]
+def cam_default() -> CameraState
+  CameraState { x: 0.0, y: 0.0, zoom: 1.0 }
+end
+
+@[nogc]
+def cam_reset(cam: Ptr[CameraState]) -> Void
+  cam.x = 0.0
+  cam.y = 0.0
+  cam.zoom = 1.0
+end
+
+@[nogc]
+def cam_clamp(cam: Ptr[CameraState], w: I32, h: I32) -> Void
+  if cam.zoom <= 1.01
+    cam.zoom = 1.0
+    cam.x = 0.0
+    cam.y = 0.0
+    return
+  end
+  if cam.zoom > 12.0
+    cam.zoom = 12.0
+  end
+  vis_w = w.to_f64 / cam.zoom
+  vis_h = h.to_f64 / cam.zoom
+  max_x = w.to_f64 - vis_w
+  max_y = h.to_f64 - vis_h
+  if max_x < 0.0
+    max_x = 0.0
+  end
+  if max_y < 0.0
+    max_y = 0.0
+  end
+  cam.x = math.clamp_f64(cam.x, 0.0, max_x)
+  cam.y = math.clamp_f64(cam.y, 0.0, max_y)
+end
+
+@[nogc]
+def cam_zoom_at(cam: Ptr[CameraState], w: I32, h: I32, sx: I32, sy: I32, scroll_y: I32) -> Void
+  if scroll_y == 0
+    return
+  end
+  old_z = cam.zoom
+  if old_z <= 0.0
+    old_z = 1.0
+  end
+  wx = cam.x + sx.to_f64 / old_z
+  wy = cam.y + sy.to_f64 / old_z
+  steps = iclamp(iabs(scroll_y), 1, 6)
+  new_z = old_z
+  if scroll_y < 0
+    si: I32 = 0
+    while si < steps
+      new_z = new_z * 1.25
+      si += 1
+    end
+  else
+    si: I32 = 0
+    while si < steps
+      new_z = new_z / 1.25
+      si += 1
+    end
+    if new_z < 1.06
+      new_z = 1.0
+    end
+  end
+  new_z = math.clamp_f64(new_z, 1.0, 12.0)
+  cam.zoom = new_z
+  cam.x = wx - sx.to_f64 / new_z
+  cam.y = wy - sy.to_f64 / new_z
+  cam_clamp(cam, w, h)
+end
+
+@[nogc]
+def screen_to_world_x(cam: CameraState, sx: I32, w: I32) -> I32
+  z = cam.zoom
+  if z <= 1.001
+    return iclamp(sx, 0, w - 1)
+  end
+  iclamp((cam.x + sx.to_f64 / z).to_i32, 0, w - 1)
+end
+
+@[nogc]
+def screen_to_world_y(cam: CameraState, sy: I32, h: I32) -> I32
+  z = cam.zoom
+  if z <= 1.001
+    return iclamp(sy, 0, h - 1)
+  end
+  iclamp((cam.y + sy.to_f64 / z).to_i32, 0, h - 1)
+end
+
+@[nogc]
+def world_to_screen_x(cam: CameraState, wx: I32) -> I32
+  ((wx.to_f64 - cam.x) * cam.zoom).to_i32
+end
+
+@[nogc]
+def world_to_screen_y(cam: CameraState, wy: I32) -> I32
+  ((wy.to_f64 - cam.y) * cam.zoom).to_i32
+end
+
+@[nogc]
+def clear_anomalies(sw: Ptr[SandWorld]) -> Void
+  for i in 0..anom_max.to_usize
+    sw.anomalies[i] = Anomaly.zero()
+  end
+  for i in 0..ring_max.to_usize
+    sw.rings[i] = ShockRing.zero()
+  end
+  for i in 0..bolt_max.to_usize
+    sw.bolts[i] = BoltArc.zero()
+  end
+  sw.anom_count = 0
+end
+
+@[nogc]
+def add_anomaly(sw: Ptr[SandWorld], kind: U8, x: I32, y: I32, spin: I8) -> I32
+  idx = sw.anom_count
+  if idx >= anom_max
+    # Evict oldest slot cyclically so placing new forces always succeeds
+    for i in 0..(anom_max - 1).to_usize
+      sw.anomalies[i] = sw.anomalies[i + 1]
+    end
+    idx = anom_max - 1
+  else
+    sw.anom_count = idx + 1
+  end
+  rad: I32 = 225
+  core: I32 = 22
+  if kind == anom_tornado
+    rad = 175
+    core = 24
+  elsif kind == anom_black_hole
+    rad = 340
+    core = 22
+  elsif kind == anom_repulsor
+    rad = 270
+    core = 22
+  end
+  sp = spin
+  if sp == 0
+    sp = 1
+  end
+  sw.anomalies[idx.to_usize] = Anomaly {
+    kind: kind,
+    spin: sp,
+    pad0: 0,
+    pad1: 0,
+    x: iclamp(x, 8, sw.w - 9),
+    y: iclamp(y, 8, sw.h - 9),
+    base_x: iclamp(x, 8, sw.w - 9),
+    rad: rad,
+    core: core,
+    consumed: 0
+  }
+  idx
+end
+
+@[nogc]
+def find_anomaly_near(sw: Ptr[SandWorld], wx: I32, wy: I32, max_dist: I32) -> I32
+  best: I32 = -1
+  best_d2: I32 = max_dist * max_dist
+  for i in 0..sw.anom_count.to_usize
+    a = sw.anomalies[i]
+    dx = a.x - wx
+    dy = a.y - wy
+    d2 = dx * dx + dy * dy
+    if d2 <= best_d2
+      best_d2 = d2
+      best = i.to_i32
+    end
+  end
+  best
+end
+
+@[nogc]
+def remove_anomaly_near(sw: Ptr[SandWorld], wx: I32, wy: I32, max_dist: I32) -> Bool
+  best = find_anomaly_near(sw, wx, wy, max_dist)
+  if best < 0
+    return false
+  end
+  rem = sw.anomalies[best.to_usize]
+  j = best
+  while j + 1 < sw.anom_count
+    sw.anomalies[j.to_usize] = sw.anomalies[(j + 1).to_usize]
+    j += 1
+  end
+  sw.anom_count = sw.anom_count - 1
+  sw.anomalies[sw.anom_count.to_usize] = Anomaly.zero()
+  if rem.kind == anom_black_hole and rem.consumed >= 150
+    detonate_blast(sw, rem.x, rem.y, 52, sw.tick ^ 0xBEEF.to_u32, 1)
+    spawn_shock_ring(sw, rem.x, rem.y, 240, 22, 1)
+  end
+  true
+end
+
+@[nogc]
+def spawn_meteor(sw: Ptr[SandWorld], tx: I32, ty: I32, seed: U32) -> Void
+  r: I32 = 16
+  dir: I32 = 1
+  if (seed & 1) == 0
+    dir = -1
+  end
+  my = iclamp(ty - 240, r + 4, sw.h - r - 5)
+  if ty < 90
+    my = r + 4
+  end
+  dy_drop = math.max_i64((ty - my).to_i64, 36).to_i32
+  dx_off = dir * (dy_drop * 2) / 5
+  mx = iclamp(tx - dx_off, r + 4, sw.w - r - 5)
+  vy_down: I8 = 24
+  vx_aim = iclamp(((tx - mx) * 24) / dy_drop, -18, 18).to_i8
+
+  y = my - r
+  while y <= my + r
+    x = mx - r
+    while x <= mx + r
+      dx = x - mx
+      dy = y - my
+      d2 = dx * dx + dy * dy
+      if d2 <= r * r and in_bounds(sw, x, y)
+        s = fast_hash(seed ^ (x * 73856093 ^ y * 19349663).to_u32)
+        kind = mat_lava
+        is_sp = false
+        v_y = vy_down
+        if d2 <= (r / 2) * (r / 2)
+          kind = mat_powder
+        elsif d2 > (r - 3) * (r - 3)
+          kind = mat_fire
+          is_sp = true
+        elsif (s & 7) == 0 and dy <= 2
+          kind = mat_stone
+          v_y = 22
+        else
+          v_y = 25
+        end
+        nc = make_cell(kind, s)
+        if is_sp
+          nc.shade = nc.shade | flag_spark
+        end
+        nc.temp = 2500
+        nc.life = 85
+        nc.vx = vx_aim
+        nc.vy = v_y
+        set_cell_wake(sw, x, y, nc)
+      end
+      x += 1
+    end
+    y += 1
+  end
+  # Supersonic atmospheric plasma wake tail behind meteor
+  for ti in 1..18
+    wx = iclamp(mx - (vx_aim.to_i32 * ti.to_i32) / 4, 2, sw.w - 3)
+    wy = iclamp(my - (vy_down.to_i32 * ti.to_i32) / 4, 2, sw.h - 3)
+    tr = iclamp(r - (ti.to_i32 * 3) / 4, 2, r)
+    s = fast_hash(seed ^ (ti.to_u32 * 0x9E3779B9.to_u32))
+    for k in 0..8
+      ks = fast_hash(s ^ k.to_u32)
+      ox = ((ks & 31).to_i32 - 15) * tr / 15
+      oy = (((ks >> 5) & 31).to_i32 - 15) * tr / 15
+      px = iclamp(wx + ox, 1, sw.w - 2)
+      py = iclamp(wy + oy, 1, sw.h - 2)
+      if sw.cells[idx_of(sw, px, py)].kind == mat_empty
+        tail_k = mat_fire
+        if (ks & 3) == 0
+          tail_k = mat_smoke
+        end
+        tc = make_cell(tail_k, ks)
+        if tail_k == mat_fire
+          tc.shade = tc.shade | flag_spark
+          tc.life = 28
+        else
+          tc.life = 90
+        end
+        tc.temp = 1500
+        tc.vx = (vx_aim.to_i32 / 2).to_i8
+        tc.vy = (vy_down.to_i32 / 2 - 2).to_i8
+        set_cell_wake(sw, px, py, tc)
+      end
+    end
+  end
+end
+
+@[nogc]
+def strike_lightning_seg(sw: Ptr[SandWorld], px_x: I32, py_y: I32, width: I32, s: U32) -> Void
+  dx = -width
+  while dx <= width
+    px = px_x + dx
+    if in_bounds(sw, px, py_y)
+      p = idx_of(sw, px, py_y)
+      cur = sw.cells[p]
+      if (cur.kind == mat_stone or cur.kind == mat_sand) and (s & 5) == 0 and iabs(dx) <= 1
+        nc = make_cell(mat_lava, s)
+        nc.temp = 2100
+        set_cell_wake(sw, px, py_y, nc)
+      elsif cur.kind == mat_powder or cur.kind == mat_oil or cur.kind == mat_wood
+        nc = make_cell(mat_fire, s)
+        nc.temp = 2200
+        nc.life = 58
+        set_cell_wake(sw, px, py_y, nc)
+      elsif cur.kind == mat_water
+        nc = make_cell(mat_steam, s)
+        nc.temp = 260
+        nc.vy = -5
+        set_cell_wake(sw, px, py_y, nc)
+      elsif cur.kind == mat_empty and iabs(dx) <= 1
+        nc = make_cell(mat_fire, s)
+        nc.shade = (nc.shade & 31.to_u8) | flag_plasma
+        nc.life = 16
+        nc.temp = 2400
+        nc.vx = (((s >> 4) & 3).to_i32 - 1).to_i8
+        nc.vy = 2
+        set_cell_wake(sw, px, py_y, nc)
+      end
+    end
+    dx += 1
+  end
+end
+
+@[nogc]
+def spawn_lightning(sw: Ptr[SandWorld], tx: I32, ty: I32, seed: U32) -> Void
+  start_y = iclamp(ty - 480, 2, ty)
+  bx = iclamp(tx + ((fast_hash(seed) & 63).to_i32 - 32), 4, sw.w - 5)
+  start_x = bx
+  by = start_y
+  s = seed
+  while by <= ty
+    s = fast_hash(s ^ (bx * 73856093 ^ by * 19349663).to_u32)
+    step_x = ((s & 7).to_i32 - 3)
+    if bx < tx - 12
+      step_x += 2
+    elsif bx > tx + 12
+      step_x -= 2
+    end
+    bx = iclamp(bx + step_x, 3, sw.w - 4)
+    strike_lightning_seg(sw, bx, by, 2, s)
+    if (s & 31) == 0 and by + 36 < ty
+      # Forked secondary branch down toward ground
+      fx = bx
+      fy = by
+      f_dir: I32 = 2
+      if (s & 64) == 0
+        f_dir = -2
+      end
+      fs = s ^ 0xA55A.to_u32
+      fk: I32 = 0
+      while fk < 24 and fy < sw.h - 4
+        fs = fast_hash(fs ^ fk.to_u32)
+        fx = iclamp(fx + f_dir + ((fs & 3).to_i32 - 1), 2, sw.w - 3)
+        fy += 2
+        strike_lightning_seg(sw, fx, fy, 1, fs)
+        fk += 1
+      end
+    end
+    by += 2
+  end
+  end_y = iclamp(ty, 4, sw.h - 5)
+  spawn_bolt_arc(sw, start_x, start_y, bx, end_y, 12, seed)
+  detonate_blast(sw, bx, end_y, 16, s, 1)
+  spawn_shock_ring(sw, bx, end_y, 125, 14, 2)
+end
+
+@[nogc]
+def spawn_eruption(sw: Ptr[SandWorld], cx: I32, cy: I32, seed: U32) -> Void
+  detonate_blast(sw, cx, cy, 16, seed ^ 0x3141, 1)
+  spawn_shock_ring(sw, cx, cy, 118, 15, 0)
+  for i in 0..96
+    s = fast_hash(seed ^ (i.to_u32 * 0x9E3779B9.to_u32))
+    ox = (s & 15).to_i32 - 8
+    oy = ((s >> 4) & 7).to_i32 - 4
+    px = iclamp(cx + ox, 2, sw.w - 3)
+    py = iclamp(cy + oy, 2, sw.h - 3)
+    kind = mat_lava
+    is_sp = false
+    if (s & 3) == 0
+      kind = mat_fire
+      is_sp = true
+    elsif (s & 7) == 5
+      kind = mat_smoke
+    end
+    nc = make_cell(kind, s)
+    if is_sp
+      nc.shade = nc.shade | flag_spark
+    end
+    nc.temp = 2100
+    nc.life = 115
+    nc.vx = iclamp(((s >> 8) & 31).to_i32 - 15, -18, 18).to_i8
+    nc.vy = iclamp(-14 - ((s >> 13) & 15).to_i32, -28, -12).to_i8
+    set_cell_wake(sw, px, py, nc)
+  end
+end
+
+@[nogc]
+def mark_dirty_row(sw: Ptr[SandWorld], x: I32, y: I32) -> Void
+  cx = x / chunk_sz
+  cy = y / chunk_sz
+  if cx < 0 or cy < 0 or cx >= sw.nx or cy >= sw.ny
+    return
+  end
+  row_c = cy * sw.nx
+  sw.dirty_next[(row_c + cx).to_usize] = 1
+  lx = x - cx * chunk_sz
+  if lx < border_guard and cx > 0
+    sw.dirty_next[(row_c + cx - 1).to_usize] = 1
+  elsif lx >= chunk_sz - border_guard and cx + 1 < sw.nx
+    sw.dirty_next[(row_c + cx + 1).to_usize] = 1
+  end
+end
+
+@[nogc]
+def prepare_anomalies_nogc(sw: Ptr[SandWorld]) -> Void
+  for i in 0..sw.anom_count.to_usize
+    if sw.anomalies[i].kind == anom_tornado
+      sway = tri_wave(sw.tick.to_i32 + sw.anomalies[i].base_x * 3, 280)
+      sw.anomalies[i].x = iclamp(sw.anomalies[i].base_x + (sway * 52) / 100, 32, sw.w - 33)
+    end
+  end
+end
+
+@[nogc]
+def apply_one_anomaly_band(sw: Ptr[SandWorld], a: Ptr[Anomaly], tick: U32, y_lo: I32, y_hi: I32, bh_delta: Ptr[U64]) -> Void
+  kind = a.kind
+  if kind == anom_none
+    return
+  end
+  if kind == anom_tornado
+    top_y = iclamp(a.y - 290, 1, sw.h - 2)
+    bot_y = iclamp(a.y + 170, 1, sw.h - 2)
+    span_y = iclamp(bot_y - top_y, 1, 520)
+    y_start = math.max_i64(top_y.to_i64, y_lo.to_i64).to_i32
+    y_end = math.min_i64(bot_y.to_i64, (y_hi - 1).to_i64).to_i32
+    if y_start > y_end
+      return
+    end
+    x0 = iclamp(a.x - a.rad - 28, 1, sw.w - 2)
+    x1 = iclamp(a.x + a.rad + 28, 1, sw.w - 2)
+    sp = a.spin.to_i32
+    y = y_start
+    while y <= y_end
+      rel = bot_y - y
+      spine_x = a.x + (tri_wave(rel + tick.to_i32 * 4, 220) * 22) / 100
+      half_w = 48 + (rel * (a.rad - 48)) / span_y
+      band_w = tri_wave(rel * 3 - tick.to_i32 * 10, 160)
+      whirl = (sp * band_w * 14) / 100
+      lx0 = iclamp(spine_x - half_w, x0, x1)
+      lx1 = iclamp(spine_x + half_w, x0, x1)
+      row_c = y * sw.w
+      x = lx0
+      while x <= lx1
+        p = (row_c + x).to_usize
+        c = sw.cells[p]
+        dx = x - spine_x
+        if c.kind != mat_empty
+          rng = (tick ^ (x * 73856093 ^ y * 19349663).to_u32) * 1664525.to_u32
+          if (c.kind == mat_stone or c.kind == mat_wood)
+            if ((rng >> 20) & 15) == 0 and iabs(dx) <= (half_w * 4) / 5
+              if c.kind == mat_stone
+                c.kind = mat_sand
+              end
+            else
+              x += 1
+              next
+            end
+          end
+          inward = (-dx * 16) / (half_w + 1)
+          nvx = inward + whirl
+          nvy: I32 = -13
+          if iabs(dx) < (half_w / 3 + 10)
+            nvy = -21
+          end
+          if rel > (span_y * 4) / 5
+            nvy = -4
+            if dx >= 0
+              nvx += 12
+            else
+              nvx -= 12
+            end
+          end
+          bvx = (c.vx.to_i32 + nvx * 2) / 3
+          bvy = (c.vy.to_i32 + nvy * 2) / 3
+          if bvx == 0 and nvx != 0
+            bvx = nvx
+          end
+          if bvy == 0 and nvy != 0
+            bvy = nvy
+          end
+          c.vx = iclamp(bvx, -28, 28).to_i8
+          c.vy = iclamp(bvy, -28, 16).to_i8
+          sw.cells[p] = c
+          mark_dirty_row(sw, x, y)
+        elsif iabs(dx) < (half_w * 3) / 4
+          rng = fast_hash(tick ^ (x * 73856093 ^ y * 19349663).to_u32)
+          if (rng & 255) == 0
+            sm = make_cell(mat_smoke, rng)
+            sm.life = 52
+            sm.temp = 26
+            sm.vx = (sp * 9).to_i8
+            sm.vy = -14
+            sw.cells[p] = sm
+            mark_dirty_row(sw, x, y)
+          end
+        end
+        x += 1
+      end
+      y += 1
+    end
+    return
+  end
+
+  r = a.rad
+  r2 = r * r
+  core = a.core
+  c2 = core * core
+  rim2 = (core + 18) * (core + 18)
+  x0 = iclamp(a.x - r, 1, sw.w - 2)
+  x1 = iclamp(a.x + r, 1, sw.w - 2)
+  y0 = math.max_i64(iclamp(a.y - r, 1, sw.h - 2).to_i64, y_lo.to_i64).to_i32
+  y1 = math.min_i64(iclamp(a.y + r, 1, sw.h - 2).to_i64, (y_hi - 1).to_i64).to_i32
+  if y0 > y1
+    return
+  end
+  sp = a.spin.to_i32
+  y = y0
+  while y <= y1
+    dy = y - a.y
+    dy2 = dy * dy
+    row_c = y * sw.w
+    x = x0
+    while x <= x1
+      dx = x - a.x
+      d2 = dx * dx + dy2
+      if d2 > r2
+        x += 1
+        next
+      end
+      p = (row_c + x).to_usize
+      c = sw.cells[p]
+      if kind == anom_black_hole
+        if d2 <= c2
+          if c.kind != mat_empty
+            bh_delta.* = bh_delta.* + 1
+            emp = Cell.zero()
+            emp.temp = 22
+            sw.cells[p] = emp
+            mark_dirty_row(sw, x, y)
+          end
+        elsif c.kind == mat_empty
+          if d2 <= rim2
+            rng = fast_hash(tick ^ (x * 1315423911 ^ y * 2654435761).to_u32)
+            if (a.consumed > 0 or (rng & 31) == 0) and (rng & 15) == 0
+              dist = (d2.to_f64).sqrt().to_i32
+              if dist < 1
+                dist = 1
+              end
+              arc = make_cell(mat_fire, rng)
+              if (rng & 7) == 0
+                arc = make_cell(mat_lava, rng)
+              else
+                arc.shade = (arc.shade & 31.to_u8) | flag_plasma
+              end
+              arc.life = 28
+              arc.temp = 1750
+              arc.vx = iclamp((-dy * sp * 14) / dist, -20, 20).to_i8
+              arc.vy = iclamp((dx * sp * 14) / dist, -20, 20).to_i8
+              sw.cells[p] = arc
+              mark_dirty_row(sw, x, y)
+            end
+          end
+        else
+          if (c.kind == mat_stone or c.kind == mat_wood)
+            rng = fast_hash(tick ^ (x * 1315423911 ^ y * 2654435761).to_u32)
+            if d2 < 175 * 175 and (rng & 15) < 2
+              if c.kind == mat_stone
+                c.kind = mat_sand
+              end
+              c.temp = c.temp + 340
+            else
+              x += 1
+              next
+            end
+          end
+          dist = (d2.to_f64).sqrt().to_i32
+          if dist < 1
+            dist = 1
+          end
+          g = iclamp((r * 16) / (dist + 12), 5, 28)
+          swirl = iclamp((core * 14) / (dist + 8), 3, 18)
+          px_v = (-dx * g - dy * sp * swirl) / dist
+          py_v = (-dy * g + dx * sp * swirl) / dist
+          if px_v == 0 and dx != 0
+            px_v = if_sign_inv(dx)
+          end
+          if py_v == 0 and dy != 0
+            py_v = if_sign_inv(dy)
+          end
+          if dist <= core + 30 and c.temp < 1400
+            c.temp = c.temp + 90
+          end
+          c.vx = iclamp(px_v, -30, 30).to_i8
+          c.vy = iclamp(py_v, -30, 30).to_i8
+          sw.cells[p] = c
+          mark_dirty_row(sw, x, y)
+        end
+      elsif kind == anom_vortex
+        if c.kind == mat_empty
+          if d2 <= rim2 and d2 > c2
+            rng = fast_hash(tick ^ (x * 1315423911 ^ y * 2654435761).to_u32)
+            if (rng & 191) == 0
+              dist = (d2.to_f64).sqrt().to_i32
+              if dist < 1
+                dist = 1
+              end
+              sp_c = make_cell(mat_fire, rng)
+              sp_c.shade = (sp_c.shade & 31.to_u8) | flag_plasma
+              sp_c.life = 20
+              sp_c.temp = 720
+              sp_c.vx = iclamp((-dy * sp * 14) / dist, -18, 18).to_i8
+              sp_c.vy = iclamp((dx * sp * 14) / dist, -18, 18).to_i8
+              sw.cells[p] = sp_c
+              mark_dirty_row(sw, x, y)
+            end
+          end
+        else
+          if (c.kind == mat_stone or c.kind == mat_wood)
+            rng = fast_hash(tick ^ (x * 1315423911 ^ y * 2654435761).to_u32)
+            if d2 < 120 * 120 and (rng & 31) == 0
+              if c.kind == mat_stone
+                c.kind = mat_sand
+              end
+            else
+              x += 1
+              next
+            end
+          end
+          dist = (d2.to_f64).sqrt().to_i32
+          if dist < 1
+            dist = 1
+          end
+          tan_mag = iclamp((r * 14) / (dist + 18), 8, 22)
+          tx = (-dy * sp * tan_mag) / dist
+          ty = (dx * sp * tan_mag) / dist
+          if dist > core + 18
+            tx += (-dx * 7) / dist
+            ty += (-dy * 7) / dist
+          else
+            tx += (dx * 10) / dist
+            ty += (dy * 10) / dist
+          end
+          c.vx = iclamp(tx, -26, 26).to_i8
+          c.vy = iclamp(ty, -26, 26).to_i8
+          sw.cells[p] = c
+          mark_dirty_row(sw, x, y)
+        end
+      elsif kind == anom_repulsor
+        if c.kind != mat_empty
+          if (c.kind == mat_stone or c.kind == mat_wood)
+            rng = fast_hash(tick ^ (x * 1315423911 ^ y * 2654435761).to_u32)
+            if d2 < 95 * 95 and (rng & 15) == 0
+              if c.kind == mat_stone
+                c.kind = mat_sand
+              end
+            else
+              x += 1
+              next
+            end
+          end
+          dist = (d2.to_f64).sqrt().to_i32
+          if dist < 1
+            dist = 1
+          end
+          mag = iclamp((r * 16) / (dist + 10), 6, 28)
+          pvx = (dx * mag) / dist
+          pvy = (dy * mag) / dist
+          if pvx == 0 and pvy == 0
+            pvy = -16
+          end
+          c.vx = iclamp(pvx, -28, 28).to_i8
+          c.vy = iclamp(pvy, -28, 28).to_i8
+          sw.cells[p] = c
+          mark_dirty_row(sw, x, y)
+        end
+      end
+      x += 1
+    end
+    y += 1
+  end
+end
+
+@[nogc]
+def if_sign_inv(v: I32) -> I32
+  if v > 0
+    return -1
+  elsif v < 0
+    return 1
+  end
+  0
+end
+
+@[nogc]
+def apply_anomalies_band_nogc(sw: Ptr[SandWorld], y_lo: I32, y_hi: I32, tick: U32, bh_slots: Ptr[U64]) -> Void
+  for i in 0..sw.anom_count.to_usize
+    apply_one_anomaly_band(sw, &sw.anomalies[i], tick, y_lo, y_hi, &bh_slots[i])
+  end
+end
+
+@[nogc]
+def apply_anomalies_nogc(sw: Ptr[SandWorld]) -> Void
+  if sw.anom_count <= 0
+    return
+  end
+  prepare_anomalies_nogc(sw)
+  tmp = StaticArray[U64, 16].zero()
+  apply_anomalies_band_nogc(sw, 0, sw.h, sw.tick, &tmp[0])
+  for i in 0..sw.anom_count.to_usize
+    if tmp[i] > 0
+      sw.anomalies[i].consumed = sw.anomalies[i].consumed + tmp[i]
+    end
+  end
+end
+
+@[nogc]
+def blend_add_px(px: Ptr[U32], idx: Usize, ar: I32, ag: I32, ab: I32) -> Void
+  cur = px[idx]
+  r = iclamp(((cur >> 16) & 0xFF).to_i32 + ar, 0, 255).to_u32
+  g = iclamp(((cur >> 8) & 0xFF).to_i32 + ag, 0, 255).to_u32
+  b = iclamp((cur & 0xFF).to_i32 + ab, 0, 255).to_u32
+  px[idx] = (0xFF.to_u32 << 24) | (r << 16) | (g << 8) | b
+end
+
+@[nogc]
+def blend_mix_px(px: Ptr[U32], idx: Usize, rr: I32, gg: I32, bb: I32, alpha: I32) -> Void
+  a = iclamp(alpha, 0, 256)
+  inv = 256 - a
+  cur = px[idx]
+  r = ((((cur >> 16) & 0xFF).to_i32 * inv) + rr * a) >> 8
+  g = ((((cur >> 8) & 0xFF).to_i32 * inv) + gg * a) >> 8
+  b = (((cur & 0xFF).to_i32 * inv) + bb * a) >> 8
+  px[idx] = (0xFF.to_u32 << 24) | (iclamp(r, 0, 255).to_u32 << 16) | (iclamp(g, 0, 255).to_u32 << 8) | iclamp(b, 0, 255).to_u32
+end
+
+@[nogc]
+def fast_angle_256(dy: I32, dx: I32) -> I32
+  ax = iabs(dx)
+  ay = iabs(dy)
+  if ax == 0 and ay == 0
+    return 0
+  end
+  t: I32 = 0
+  if ax >= ay
+    t = (ay * 32) / ax
+  else
+    t = 64 - (ax * 32) / ay
+  end
+  q: I32 = t
+  if dx < 0 and dy >= 0
+    q = 128 - t
+  elsif dx < 0 and dy < 0
+    q = 128 + t
+  elsif dx >= 0 and dy < 0
+    q = 256 - t
+  end
+  q & 255
+end
+
+@[nogc]
+def draw_bolt_glow_seg(px: Ptr[U32], w: I32, h: I32, stride: I32, x0: I32, y0: I32, x1: I32, y1: I32, fade: I32, rad_scale: I32) -> Void
+  dx = x1 - x0
+  dy = y1 - y0
+  steps = iclamp(math.max_i64(iabs(dx).to_i64, iabs(dy).to_i64).to_i32, 1, 140)
+  hr = iclamp(rad_scale, 2, 5)
+  i: I32 = 0
+  while i <= steps
+    sx = x0 + (dx * i) / steps
+    sy = y0 + (dy * i) / steps
+    oy: I32 = -hr
+    while oy <= hr
+      py = sy + oy
+      if py >= 0 and py < h
+        row = py * stride
+        ox: I32 = -hr
+        while ox <= hr
+          pxx = sx + ox
+          if pxx >= 0 and pxx < w
+            d2 = ox * ox + oy * oy
+            if d2 == 0
+              blend_add_px(px, (row + pxx).to_usize, (230 * fade) >> 8, (245 * fade) >> 8, (255 * fade) >> 8)
+            elsif d2 <= 2
+              blend_add_px(px, (row + pxx).to_usize, (125 * fade) >> 8, (185 * fade) >> 8, (255 * fade) >> 8)
+            elsif d2 <= 8
+              blend_add_px(px, (row + pxx).to_usize, (48 * fade) >> 8, (105 * fade) >> 8, (195 * fade) >> 8)
+            elsif d2 <= hr * hr
+              blend_add_px(px, (row + pxx).to_usize, (20 * fade) >> 8, (42 * fade) >> 8, (96 * fade) >> 8)
+            end
+          end
+          ox += 1
+        end
+      end
+      oy += 1
+    end
+    i += 1
+  end
+end
+
+@[nogc]
+def render_world_effects_band_nogc(px: Ptr[U32], stride: I32, sw: Ptr[SandWorld], cam: CameraState, y_lo: I32, y_hi: I32) -> Void
+  w = sw.w
+  h = sw.h
+  zoom = cam.zoom
+  if zoom <= 0.0
+    zoom = 1.0
+  end
+
+  # 1. Shockwave Ring Refraction + Blast Flash Annuli
+  for ri in 0..ring_max.to_usize
+    rg = sw.rings[ri]
+    if rg.active == 0
+      next
+    end
+    fade = (rg.life * 256) / math.max_i64(rg.max_life.to_i64, 1).to_i32
+    sx = world_to_screen_x(cam, rg.x)
+    sy = world_to_screen_y(cam, rg.y)
+    sr = iclamp((rg.rad.to_f64 * zoom).to_i32, 4, 480)
+    bw = iclamp(sr / 5, 7, 26)
+    max_r = sr + bw
+    x0 = iclamp(sx - max_r, 0, w - 1)
+    x1 = iclamp(sx + max_r, 0, w - 1)
+    y0 = math.max_i64(iclamp(sy - max_r, 0, h - 1).to_i64, y_lo.to_i64).to_i32
+    y1 = math.min_i64(iclamp(sy + max_r, 0, h - 1).to_i64, (y_hi - 1).to_i64).to_i32
+    if y0 > y1
+      next
+    end
+    min_r = math.max_i64((sr - bw).to_i64, 0).to_i32
+    min_r2 = min_r * min_r
+    max_r2 = max_r * max_r
+    rr: I32 = 255
+    gg: I32 = 175
+    bb: I32 = 72
+    if rg.kind == 1
+      rr = 220
+      gg = 135
+      bb = 255
+    elsif rg.kind == 2
+      rr = 140
+      gg = 225
+      bb = 255
+    end
+    py = y0
+    while py <= y1
+      dy = py - sy
+      dy2 = dy * dy
+      wy = iclamp(screen_to_world_y(cam, py, h), 0, h - 1)
+      sky = row_sky_color(wy, h)
+      row_p = py * stride
+      pxx = x0
+      while pxx <= x1
+        dx = pxx - sx
+        d2 = dx * dx + dy2
+        if d2 >= min_r2 and d2 <= max_r2 and d2 > 0
+          rf = (d2.to_f64).sqrt()
+          dist = rf.to_i32
+          band = iabs(dist - sr)
+          if band <= bw
+            str_b = ((bw - band) * fade) / bw
+            push = (str_b * 7) >> 8
+            if push > 0
+              wx_b = iclamp(screen_to_world_x(cam, pxx, w), 0, w - 1)
+              swx = iclamp(wx_b - (dx * push) / math.max_i64(dist.to_i64, 1).to_i32, 0, w - 1)
+              swy = iclamp(wy - (dy * push) / math.max_i64(dist.to_i64, 1).to_i32, 0, h - 1)
+              lt = sample_light_at(sw, swx, swy)
+              px[(row_p + pxx).to_usize] = shade_world_pixel(sw, swx, swy, lt.r, lt.g, lt.b, sky.r, sky.g, sky.b, sw.tick)
+            end
+            blend_add_px(px, (row_p + pxx).to_usize, (rr * str_b) >> 9, (gg * str_b) >> 9, (bb * str_b) >> 9)
+          end
+        end
+        pxx += 1
+      end
+      py += 1
+    end
+  end
+
+  # 2. World-Space Anomaly Shaders (Black Hole Lensing, Tornado Funnel, Vortex Spirals, Repulsor Waves)
+  for ai in 0..sw.anom_count.to_usize
+    a = sw.anomalies[ai]
+    if a.kind == anom_none
+      next
+    end
+    sx = world_to_screen_x(cam, a.x)
+    sy = world_to_screen_y(cam, a.y)
+    sp = a.spin.to_i32
+
+    if a.kind == anom_black_hole
+      sc_f = math.clamp_f64(a.core.to_f64 * zoom, 6.0, 140.0)
+      sl = math.min_i64((sc_f * 2.9).to_i64, 210).to_i32
+      sl2 = sl * sl
+      x0 = iclamp(sx - sl, 0, w - 1)
+      x1 = iclamp(sx + sl, 0, w - 1)
+      y0 = math.max_i64(iclamp(sy - sl, 0, h - 1).to_i64, y_lo.to_i64).to_i32
+      y1 = math.min_i64(iclamp(sy + sl, 0, h - 1).to_i64, (y_hi - 1).to_i64).to_i32
+      if y0 > y1
+        next
+      end
+      mass_boost = iclamp((a.consumed / 6).to_i32, 0, 90)
+      py = y0
+      while py <= y1
+        dy = py - sy
+        dy2_i = dy * dy
+        dy_f = dy.to_f64
+        row_p = py * stride
+        pxx = x0
+        while pxx <= x1
+          dx = pxx - sx
+          d2_i = dx * dx + dy2_i
+          if d2_i <= sl2
+            dx_f = dx.to_f64
+            d2 = d2_i.to_f64
+            r = d2.sqrt()
+            ang = fast_angle_256(dy, dx)
+            tilt_y = dy_f * 3.1 + dx_f * 0.42
+            ed = (dx_f * dx_f + tilt_y * tilt_y).sqrt()
+            swirl = (tri_wave(ang * 3 - sw.tick.to_i32 * sp * 9 + ed.to_i32 * 4, 256) + 100) / 2
+            doppler = iclamp(110 + ((dx * sp * 60) / math.max_i64(sl.to_i64, 1).to_i32), 65, 165)
+
+            if r < sc_f - 1.5
+              px[(row_p + pxx).to_usize] = 0xFF030208.to_u32
+              if dy_f > -1.0 and ed >= sc_f * 0.68 and ed <= sc_f * 2.25
+                ring_p = 256 - ((math.abs_f64(ed - sc_f * 1.32) * 256.0) / (sc_f * 0.95 + 1.0)).to_i32
+                ring_p = iclamp(ring_p, 0, 256)
+                ar = ((255 * doppler) / 115) * (60 + swirl / 2) / 100
+                ag = ((165 * doppler) / 115) * (50 + swirl / 2) / 100
+                ab = 58 + mass_boost / 2
+                blend_mix_px(px, (row_p + pxx).to_usize, ar, ag, ab, (ring_p * 235) >> 8)
+              end
+            else
+              deflect = (sc_f * sc_f) / (d2 + sc_f * 2.0 + 4.0)
+              if deflect > 0.92
+                deflect = 0.92
+              end
+              l_scale = 1.0 - deflect
+              swx = iclamp((a.x.to_f64 + (dx_f * l_scale) / zoom).to_i32, 0, w - 1)
+              swy = iclamp((a.y.to_f64 + (dy_f * l_scale) / zoom).to_i32, 0, h - 1)
+              sky_l = row_sky_color(swy, h)
+              lt_l = sample_light_at(sw, swx, swy)
+              px[(row_p + pxx).to_usize] = shade_world_pixel(sw, swx, swy, lt_l.r, lt_l.g, lt_l.b, sky_l.r, sky_l.g, sky_l.b, sw.tick)
+
+              pr_dist = math.abs_f64(r - (sc_f + 1.2))
+              if pr_dist < 5.5
+                ph_i = ((5.5 - pr_dist) * 256.0 / 5.5).to_i32
+                blend_add_px(px, (row_p + pxx).to_usize, (255 * ph_i) >> 8, (195 * ph_i) >> 8, ((110 + mass_boost) * ph_i) >> 8)
+              end
+              disk_w = math.abs_f64(ed - sc_f * 1.45)
+              if disk_w < sc_f * 0.95
+                dk = ((sc_f * 0.95 - disk_w) * 220.0 / (sc_f * 0.95 + 1.0)).to_i32
+                dk = (dk * (72 + swirl / 3)) / 100
+                blend_add_px(px, (row_p + pxx).to_usize, ((235 * doppler / 115) * dk) >> 8, ((115 * doppler / 115) * dk) >> 8, ((85 + mass_boost) * dk) >> 8)
+              end
+            end
+          end
+          pxx += 1
+        end
+        py += 1
+      end
+
+    elsif a.kind == anom_tornado
+      top_wy = iclamp(a.y - 290, 0, h - 1)
+      bot_wy = iclamp(a.y + 170, 0, h - 1)
+      span_wy = iclamp(bot_wy - top_wy, 1, 520)
+      sy0 = math.max_i64(iclamp(world_to_screen_y(cam, top_wy), 0, h - 1).to_i64, y_lo.to_i64).to_i32
+      sy1 = math.min_i64(iclamp(world_to_screen_y(cam, bot_wy), 0, h - 1).to_i64, (y_hi - 1).to_i64).to_i32
+      if sy0 > sy1
+        next
+      end
+      py = sy0
+      while py <= sy1
+        wy = iclamp(screen_to_world_y(cam, py, h), top_wy, bot_wy)
+        rel = bot_wy - wy
+        vfade: I32 = 256
+        top_zone = (span_wy * 74) / 100
+        if rel > top_zone
+          vfade = iclamp(((span_wy - rel) * 256) / math.max_i64((span_wy - top_zone).to_i64, 1).to_i32, 0, 256)
+        elsif rel < 36
+          vfade = iclamp((rel * 256) / 36, 32, 256)
+        end
+        if vfade > 4
+          spine_wx = a.x + (tri_wave(rel + sw.tick.to_i32 * 4, 220) * 22) / 100
+          half_w_s = ((48 + (rel * (a.rad - 48)) / span_wy).to_f64 * zoom).to_i32
+          spine_sx = world_to_screen_x(cam, spine_wx)
+          x0 = iclamp(spine_sx - half_w_s, 0, w - 1)
+          x1 = iclamp(spine_sx + half_w_s, 0, w - 1)
+          row_p = py * stride
+          lt = sample_light_at(sw, iclamp(spine_wx, 0, w - 1), wy)
+          hw_safe = math.max_i64(half_w_s.to_i64, 1).to_i32
+          pxx = x0
+          while pxx <= x1
+            dx = pxx - spine_sx
+            adx = iabs(dx)
+            norm = 256 - (adx * 256) / hw_safe
+            cyl_x = (dx * 128) / hw_safe
+            helix = tri_wave(cyl_x * 2 - wy * 3 + sw.tick.to_i32 * sp * 10, 256)
+            band = (helix + 120) >> 1
+            alpha = (((norm * norm * (36 + (band >> 2))) >> 14) * vfade) >> 8
+            if rel < 64
+              alpha = (alpha * 5) >> 2
+            end
+            if alpha > 4
+              mr = 136 + (band >> 2) + (lt.r >> 2)
+              mg = 160 + (band >> 2) + (lt.g >> 2)
+              mb = 186 + (band / 5) + (lt.b >> 2)
+              if rel < 68
+                mr += 24
+                mg += 8
+                mb -= 16
+              end
+              blend_mix_px(px, (row_p + pxx).to_usize, mr, mg, mb, iclamp(alpha, 0, 134))
+            end
+            pxx += 1
+          end
+        end
+        py += 1
+      end
+
+    elsif a.kind == anom_vortex
+      rs = iclamp(((a.core.to_f64 + 62.0) * zoom).to_i32, 18, 180)
+      x0 = iclamp(sx - rs, 0, w - 1)
+      x1 = iclamp(sx + rs, 0, w - 1)
+      y0 = math.max_i64(iclamp(sy - rs, 0, h - 1).to_i64, y_lo.to_i64).to_i32
+      y1 = math.min_i64(iclamp(sy + rs, 0, h - 1).to_i64, (y_hi - 1).to_i64).to_i32
+      if y0 > y1
+        next
+      end
+      rs2 = rs * rs
+      core_s = iclamp((6.0 * zoom).to_i32, 3, 24)
+      py = y0
+      while py <= y1
+        dy = py - sy
+        dy2 = dy * dy
+        row_p = py * stride
+        pxx = x0
+        while pxx <= x1
+          dx = pxx - sx
+          d2 = dx * dx + dy2
+          if d2 <= rs2 and d2 > 0
+            r = (d2.to_f64).sqrt().to_i32
+            ang = fast_angle_256(dy, dx)
+            phase = (ang * 3 - sw.tick.to_i32 * sp * 14 - (r * 256) / math.max_i64(rs.to_i64, 1).to_i32)
+            arm = tri_wave(phase, 256)
+            if arm > 12
+              falloff = ((rs - r) * (arm - 12)) / (rs + 1)
+              blend_add_px(px, (row_p + pxx).to_usize, falloff / 3, falloff, (falloff * 9) / 10)
+            end
+            if r <= core_s
+              blend_add_px(px, (row_p + pxx).to_usize, 70, 180, 175)
+            end
+          end
+          pxx += 1
+        end
+        py += 1
+      end
+
+    elsif a.kind == anom_repulsor
+      rs = iclamp(((a.core.to_f64 + 64.0) * zoom).to_i32, 18, 170)
+      x0 = iclamp(sx - rs, 0, w - 1)
+      x1 = iclamp(sx + rs, 0, w - 1)
+      y0 = math.max_i64(iclamp(sy - rs, 0, h - 1).to_i64, y_lo.to_i64).to_i32
+      y1 = math.min_i64(iclamp(sy + rs, 0, h - 1).to_i64, (y_hi - 1).to_i64).to_i32
+      if y0 > y1
+        next
+      end
+      rs2 = rs * rs
+      core_r = iclamp((7.0 * zoom).to_i32, 4, 28)
+      py = y0
+      while py <= y1
+        dy = py - sy
+        dy2 = dy * dy
+        row_p = py * stride
+        pxx = x0
+        while pxx <= x1
+          dx = pxx - sx
+          d2 = dx * dx + dy2
+          if d2 <= rs2
+            r = (d2.to_f64).sqrt().to_i32
+            wave = tri_wave(r * 6 - sw.tick.to_i32 * 16, 192)
+            falloff = ((rs - r) * 140) / (rs + 1)
+            if wave > 20
+              intensity = (falloff * (wave - 20)) / 100
+              blend_add_px(px, (row_p + pxx).to_usize, intensity / 3, (intensity * 4) / 5, intensity)
+            end
+            if r <= core_r
+              blend_add_px(px, (row_p + pxx).to_usize, 80, 155, 220)
+            end
+          end
+          pxx += 1
+        end
+        py += 1
+      end
+    end
+  end
+end
+
+@[nogc]
+def render_bolt_arcs_nogc(px: Ptr[U32], stride: I32, sw: Ptr[SandWorld], cam: CameraState) -> Void
+  w = sw.w
+  h = sw.h
+  for bi in 0..bolt_max.to_usize
+    bt = sw.bolts[bi]
+    if bt.active == 0
+      next
+    end
+    fade = (bt.life * 256) / math.max_i64(bt.max_life.to_i64, 1).to_i32
+    cur_wx = bt.x0
+    cur_wy = bt.y0
+    s = bt.seed ^ ((sw.tick >> 1) & 3).to_u32
+    tot_segs: I32 = 26
+    si: I32 = 1
+    while si <= tot_segs
+      s = fast_hash(s ^ si.to_u32)
+      jit = ((s & 31).to_i32 - 15) * (tot_segs - si + 4) / tot_segs
+      nxt_wx = bt.x0 + ((bt.x1 - bt.x0) * si) / tot_segs + jit
+      if si == tot_segs
+        nxt_wx = bt.x1
+      end
+      nxt_wy = bt.y0 + ((bt.y1 - bt.y0) * si) / tot_segs
+      sx0 = world_to_screen_x(cam, cur_wx)
+      sy0 = world_to_screen_y(cam, cur_wy)
+      sx1 = world_to_screen_x(cam, nxt_wx)
+      sy1 = world_to_screen_y(cam, nxt_wy)
+      draw_bolt_glow_seg(px, w, h, stride, sx0, sy0, sx1, sy1, fade, 4)
+      if (si == 7 or si == 13 or si == 19) and bt.y1 - bt.y0 > 60
+        fdir: I32 = 1
+        if (s & 64) == 0
+          fdir = -1
+        end
+        bx0 = nxt_wx
+        by0 = nxt_wy
+        for fk in 1..4
+          fs = fast_hash(s ^ (fk.to_u32 * 0x517CC1B7.to_u32))
+          bx1 = bx0 + fdir * (12 + ((fs >> 4) & 15).to_i32) + ((fs & 7).to_i32 - 3)
+          by1 = iclamp(by0 + 18 + ((fs >> 8) & 15).to_i32, 0, h - 1)
+          draw_bolt_glow_seg(px, w, h, stride, world_to_screen_x(cam, bx0), world_to_screen_y(cam, by0), world_to_screen_x(cam, bx1), world_to_screen_y(cam, by1), (fade * 2) / 3, 2)
+          bx0 = bx1
+          by0 = by1
+        end
+      end
+      cur_wx = nxt_wx
+      cur_wy = nxt_wy
+      si += 1
+    end
+    gx = world_to_screen_x(cam, bt.x1)
+    gy = world_to_screen_y(cam, bt.y1)
+    fr: I32 = 14
+    oy = -fr
+    while oy <= fr
+      py = gy + oy
+      if py >= 0 and py < h
+        row = py * stride
+        ox = -fr
+        while ox <= fr
+          pxx = gx + ox
+          if pxx >= 0 and pxx < w
+            d2 = ox * ox + oy * oy
+            if d2 <= fr * fr
+              fo = ((fr * fr - d2) * fade) / (fr * fr)
+              blend_add_px(px, (row + pxx).to_usize, (160 * fo) >> 8, (220 * fo) >> 8, (255 * fo) >> 8)
+            end
+          end
+          ox += 1
+        end
+      end
+      oy += 1
+    end
+  end
+end
+
+@[nogc]
+def render_world_effects_nogc(px: Ptr[U32], stride: I32, sw: Ptr[SandWorld], cam: CameraState) -> Void
+  render_world_effects_band_nogc(px, stride, sw, cam, 0, sw.h)
+  render_bolt_arcs_nogc(px, stride, sw, cam)
+end
+
+@[nogc]
+def render_anomalies_overlay_nogc(c: Ptr[Canvas], sw: Ptr[SandWorld], cam: CameraState) -> Void
+  for i in 0..sw.anom_count.to_usize
+    a = sw.anomalies[i]
+    sx = world_to_screen_x(cam, a.x)
+    sy = world_to_screen_y(cam, a.y)
+    if a.kind == anom_black_hole
+      sr = iclamp((a.core.to_f64 * cam.zoom).to_i32, 8, 120)
+      cvs.canvas_draw_line_aa(c, sx - sr - 6, sy, sx - sr - 1, sy, 1.0.to_f32, col.rgba(255, 190, 110, 115))
+      cvs.canvas_draw_line_aa(c, sx + sr + 1, sy, sx + sr + 6, sy, 1.0.to_f32, col.rgba(255, 190, 110, 115))
+    elsif a.kind == anom_tornado
+      cvs.canvas_draw_line_aa(c, sx - 6, sy, sx + 6, sy, 1.0.to_f32, col.rgba(175, 225, 255, 120))
+    elsif a.kind == anom_vortex
+      cvs.canvas_fill_circle(c, sx, sy, 2, col.rgba(110, 245, 225, 150))
+    elsif a.kind == anom_repulsor
+      cvs.canvas_fill_circle(c, sx, sy, 2, col.rgba(130, 205, 255, 150))
+    end
+  end
+end
+
+# --- Persistent @[nogc] Multi-Threaded Worker Pool ---
+
+class SandPool
+  mtx: thread.Mutex
+  cv_work: thread.CondVar
+  cv_done: thread.CondVar
+  workers: Array[thread.Thread]
+  slots: I32
+  sw: Ptr[SandWorld]
+  px_out: Ptr[U32]?
+  px_stride: I32
+  task_kind: I32 # 0=checkerboard phase, 1=render
+  phase: I32
+  par: U8
+  tick: U32
+  cam_x: F64
+  cam_y: F64
+  cam_zoom: F64
+  gen: sync.AtomicI32
+  next_item: sync.AtomicI32
+  active_cnt: sync.AtomicI32
+  active_sum: StaticArray[Usize, 64]
+  bh_consumed: StaticArray[U64, 512]
+  stop: sync.AtomicI32
+
+  def initialize(sw_ptr: Ptr[SandWorld], req_threads: I32)
+    @mtx = thread.Mutex.new()
+    @cv_work = thread.CondVar.new()
+    @cv_done = thread.CondVar.new()
+    @workers = Array[thread.Thread].new()
+    n = req_threads
+    if n <= 0
+      n = math.clamp_i64(cpu.logical_count().to_i64, 1, 16).to_i32
+    end
+    if n > 32
+      n = 32
+    end
+    @slots = n
+    @sw = sw_ptr
+    @px_out = nil
+    @px_stride = sw_ptr.w
+    @task_kind = 0
+    @phase = 0
+    @par = 1
+    @tick = 0
+    @cam_x = 0.0
+    @cam_y = 0.0
+    @cam_zoom = 1.0
+    @gen = sync.AtomicI32.new(0)
+    @next_item = sync.AtomicI32.new(0)
+    @active_cnt = sync.AtomicI32.new(0)
+    @active_sum = StaticArray[Usize, 64].zero()
+    @bh_consumed = StaticArray[U64, 512].zero()
+    @stop = sync.AtomicI32.new(0)
+    for wi in 1..n
+      slot = wi
+      th = thread.spawn(fn() -> Void do
+          self.worker_loop(slot)
+        end)
+      if th.handle != 0
+        @workers.push(th)
+      end
+    end
+    @slots = @workers.len.to_i32 + 1
+  end
+
+  @[nogc]
+  def set_camera(cx: F64, cy: F64, cz: F64) -> Void
+    @cam_x = cx
+    @cam_y = cy
+    @cam_zoom = cz
+  end
+
+  @[nogc]
+  def run_slot_work(slot: I32) -> Void
+    sw = @sw
+    if @task_kind == 0
+      px = @phase & 1
+      py = (@phase >> 1) & 1
+      half_x = (sw.nx + 1) / 2
+      half_y = (sw.ny + 1) / 2
+      tot = half_x * half_y
+      loc_act: Usize = 0
+      while true
+        i0 = @next_item.fetch_add(4)
+        if i0 >= tot
+          break
+        end
+        i1 = i0 + 4
+        if i1 > tot
+          i1 = tot
+        end
+        k = i0
+        while k < i1
+          cx = (k % half_x) * 2 + px
+          cy = (k / half_x) * 2 + py
+          if cx < sw.nx and cy < sw.ny
+            cidx = (cy * sw.nx + cx).to_usize
+            if sw.dirty_cur[cidx] != 0
+              loc_act += step_chunk(sw, cx, cy, @par, @tick)
+            end
+          end
+          k += 1
+        end
+      end
+      if @phase == 0
+        @active_sum[slot.to_usize] = loc_act
+      else
+        @active_sum[slot.to_usize] = @active_sum[slot.to_usize] + loc_act
+      end
+    elsif @task_kind == 2
+      while true
+        ly0 = @next_item.fetch_add(8)
+        if ly0 >= sw.lh
+          break
+        end
+        ly1 = ly0 + 8
+        if ly1 > sw.lh
+          ly1 = sw.lh
+        end
+        emit_light_rows_nogc(sw, ly0, ly1)
+      end
+    elsif @task_kind == 3
+      base = (slot * anom_max).to_usize
+      for ai in 0..anom_max.to_usize
+        @bh_consumed[base + ai] = 0
+      end
+      while true
+        y0 = @next_item.fetch_add(chunk_sz)
+        if y0 >= sw.h
+          break
+        end
+        y1 = y0 + chunk_sz
+        if y1 > sw.h
+          y1 = sw.h
+        end
+        apply_anomalies_band_nogc(sw, y0, y1, @tick, &@bh_consumed[base])
+      end
+    elsif @task_kind == 4
+      p_opt = @px_out
+      if p_opt != nil
+        out_px: Ptr[U32] = p_opt
+        cam = CameraState { x: @cam_x, y: @cam_y, zoom: @cam_zoom }
+        while true
+          y0 = @next_item.fetch_add(32)
+          if y0 >= sw.h
+            break
+          end
+          y1 = y0 + 32
+          if y1 > sw.h
+            y1 = sw.h
+          end
+          render_world_effects_band_nogc(out_px, @px_stride, sw, cam, y0, y1)
+        end
+      end
+    else
+      p_opt = @px_out
+      if p_opt != nil
+        out_px: Ptr[U32] = p_opt
+        zoomed = @cam_zoom > 1.001
+        while true
+          y0 = @next_item.fetch_add(32)
+          if y0 >= sw.h
+            break
+          end
+          y1 = y0 + 32
+          if y1 > sw.h
+            y1 = sw.h
+          end
+          if zoomed
+            render_rows_zoom(sw, out_px, @px_stride, y0, y1, @tick, @cam_x, @cam_y, @cam_zoom)
+          else
+            render_rows(sw, out_px, @px_stride, y0, y1, @tick)
+          end
+        end
+      end
+    end
+  end
+
+  @[nogc]
+  def worker_loop(slot: I32) -> Void
+    local_gen: I32 = 0
+    while @stop.load_acquire() == 0
+      sp: I32 = 0
+      while sp < 2048 and @stop.load_acquire() == 0 and @gen.load_acquire() == local_gen
+        sync.cpu_pause()
+        sp += 1
+      end
+      if @gen.load_acquire() == local_gen
+        @mtx.lock()
+        while @stop.load_acquire() == 0 and @gen.load_acquire() == local_gen
+          @cv_work.wait(@mtx)
+        end
+        @mtx.unlock()
+      end
+      if @stop.load_acquire() != 0
+        break
+      end
+      local_gen = @gen.load_acquire()
+      self.run_slot_work(slot)
+      if @active_cnt.fetch_sub(1) == 1
+        @mtx.lock()
+        @cv_done.signal()
+        @mtx.unlock()
+      end
+    end
+  end
+
+  @[nogc]
+  def dispatch(kind: I32, phase: I32, par: U8, tick: U32, px: Ptr[U32]?, stride: I32) -> Void
+    @task_kind = kind
+    @phase = phase
+    @par = par
+    @tick = tick
+    @px_out = px
+    @px_stride = stride
+    @next_item.store_release(0)
+    if @slots <= 1
+      self.run_slot_work(0)
+      return
+    end
+    @active_cnt.store_release(@slots)
+    @mtx.lock()
+    _ = @gen.fetch_add(1)
+    @cv_work.broadcast()
+    @mtx.unlock()
+
+    self.run_slot_work(0)
+    if @active_cnt.fetch_sub(1) > 1
+      sp: I32 = 0
+      while sp < 2048 and @active_cnt.load_acquire() > 0
+        sync.cpu_pause()
+        sp += 1
+      end
+      if @active_cnt.load_acquire() > 0
+        @mtx.lock()
+        while @active_cnt.load_acquire() > 0
+          @cv_done.wait(@mtx)
+        end
+        @mtx.unlock()
+      end
+    end
+  end
+
+  def close() -> Void
+    @mtx.lock()
+    @stop.store_release(1)
+    @cv_work.broadcast()
+    @mtx.unlock()
+    for w in @workers
+      _ = w.join()
+    end
+    @mtx.destroy()
+    @cv_work.destroy()
+    @cv_done.destroy()
+  end
+end
+
+@[nogc]
+def update_lightfield_nogc(pool: SandPool, sw: Ptr[SandWorld]) -> Void
+  pool.dispatch(2, 0, 1, sw.tick, nil, sw.w)
+  inject_fx_lights_nogc(sw)
+  blur_lightfield_nogc(sw)
+end
+
+@[nogc]
+def apply_anomalies_pool_nogc(pool: SandPool, sw: Ptr[SandWorld]) -> Void
+  if sw.anom_count <= 0
+    return
+  end
+  prepare_anomalies_nogc(sw)
+  pool.dispatch(3, 0, 1, sw.tick, nil, sw.w)
+  for si in 0..pool.slots.to_usize
+    base = si * anom_max.to_usize
+    for ai in 0..sw.anom_count.to_usize
+      delta = pool.bh_consumed[base + ai]
+      if delta > 0
+        sw.anomalies[ai].consumed = sw.anomalies[ai].consumed + delta
+      end
+    end
+  end
+end
+
+@[nogc]
+def render_world_effects_pool_nogc(pool: SandPool, px: Ptr[U32], stride: I32, sw: Ptr[SandWorld], cam: CameraState) -> Void
+  has_fx = sw.anom_count > 0
+  if !has_fx
+    for ri in 0..ring_max.to_usize
+      if sw.rings[ri].active != 0
+        has_fx = true
+        break
+      end
+    end
+  end
+  if has_fx
+    pool.set_camera(cam.x, cam.y, cam.zoom)
+    pool.dispatch(4, 0, 1, sw.tick, px, stride)
+  end
+  render_bolt_arcs_nogc(px, stride, sw, cam)
+end
+
+@[nogc]
+def step_world_nogc(pool: SandPool, sw: Ptr[SandWorld]) -> Void
+  tmp = sw.dirty_cur
+  sw.dirty_cur = sw.dirty_next
+  sw.dirty_next = tmp
+  for i in 0..sw.total_chunks.to_usize
+    sw.dirty_next[i] = 0
+  end
+  sw.tick = sw.tick + 1
+  step_fx_nogc(sw)
+  par: U8 = ((sw.tick & 1) + 1).to_u8
+  for p in 0..4
+    pool.dispatch(0, p.to_i32, par, sw.tick, nil, sw.w)
+  end
+  tot_act: Usize = 0
+  for si in 0..pool.slots.to_usize
+    tot_act += pool.active_sum[si]
+  end
+  sw.active_cells = tot_act
+end
+
+@[nogc]
+def stamp_brush(sw: Ptr[SandWorld], cx: I32, cy: I32, rad: I32, kind: U8, rng_seed: U32) -> Void
+  r2 = rad * rad
+  y = cy - rad
+  while y <= cy + rad
+    x = cx - rad
+    while x <= cx + rad
+      dx = x - cx
+      dy = y - cy
+      if dx * dx + dy * dy <= r2 and in_bounds(sw, x, y)
+        s = fast_hash(rng_seed ^ (x * 73856093 ^ y * 19349663).to_u32)
+        if kind == mat_empty or kind == mat_stone or kind == mat_wood or kind == mat_water or kind == mat_oil or kind == mat_acid or kind == mat_lava or (s & 1) == 0
+          nc = make_cell(kind, s)
+          if kind == mat_empty
+            nc.temp = 22
+          end
+          set_cell_wake(sw, x, y, nc)
+        end
+      end
+      x += 1
+    end
+    y += 1
+  end
+end
+
+@[nogc]
+def paint_stroke(sw: Ptr[SandWorld], x0: I32, y0: I32, x1: I32, y1: I32, rad: I32, kind: U8, seed: U32) -> Void
+  dx = x1 - x0
+  dy = y1 - y0
+  steps = math.max_i64(math.abs_i64(dx.to_i64), math.abs_i64(dy.to_i64)).to_i32
+  step_inc = math.max_i64((rad / 3).to_i64, 1).to_i32
+  if steps <= 0
+    stamp_brush(sw, x1, y1, rad, kind, seed)
+    return
+  end
+  i: I32 = 0
+  while i <= steps
+    bx = x0 + (dx * i) / steps
+    by = y0 + (dy * i) / steps
+    stamp_brush(sw, bx, by, rad, kind, seed ^ i.to_u32)
+    i += step_inc
+  end
+end
+
+@[nogc]
+def fill_world_rect(sw: Ptr[SandWorld], x0: I32, y0: I32, x1: I32, y1: I32, kind: U8, seed: U32) -> Void
+  cx0 = iclamp(x0, 0, sw.w)
+  cx1 = iclamp(x1, 0, sw.w)
+  cy0 = iclamp(y0, 0, sw.h)
+  cy1 = iclamp(y1, 0, sw.h)
+  y = cy0
+  while y < cy1
+    x = cx0
+    while x < cx1
+      s = fast_hash(seed ^ (x * 1315423911 ^ y * 2654435761).to_u32)
+      sw.cells[idx_of(sw, x, y)] = make_cell(kind, s)
+      x += 1
+    end
+    y += 1
+  end
+end
+
+@[nogc]
+def noise1d(x: I32, step_pow: I32, seed: U32) -> I32
+  gx = x >> step_pow
+  fx = x - (gx << step_pow)
+  u = ((fx.to_i64 << 8) >> step_pow)
+  s = (u * u * (768 - 2 * u)) >> 16
+  v0 = (fast_hash(seed ^ (gx.to_u32 * 0x9E3779B1.to_u32)) & 255).to_i64
+  v1 = (fast_hash(seed ^ ((gx + 1).to_u32 * 0x9E3779B1.to_u32)) & 255).to_i64
+  (v0 + (((v1 - v0) * s) >> 8)).to_i32
+end
+
+@[nogc]
+def noise2d(x: I32, y: I32, step_pow: I32, seed: U32) -> I32
+  gx = x >> step_pow
+  gy = y >> step_pow
+  ux = (((x - (gx << step_pow)).to_i64 << 8) >> step_pow)
+  uy = (((y - (gy << step_pow)).to_i64 << 8) >> step_pow)
+  sx = (ux * ux * (768 - 2 * ux)) >> 16
+  sy = (uy * uy * (768 - 2 * uy)) >> 16
+  h00 = fast_hash(seed ^ (gx.to_u32 * 374761393 ^ gy.to_u32 * 668265263)) & 255
+  h10 = fast_hash(seed ^ ((gx + 1).to_u32 * 374761393 ^ gy.to_u32 * 668265263)) & 255
+  h01 = fast_hash(seed ^ (gx.to_u32 * 374761393 ^ (gy + 1).to_u32 * 668265263)) & 255
+  h11 = fast_hash(seed ^ ((gx + 1).to_u32 * 374761393 ^ (gy + 1).to_u32 * 668265263)) & 255
+  a = h00.to_i64 + (((h10.to_i64 - h00.to_i64) * sx) >> 8)
+  b = h01.to_i64 + (((h11.to_i64 - h01.to_i64) * sx) >> 8)
+  (a + (((b - a) * sy) >> 8)).to_i32
+end
+
+@[nogc]
+def stamp_keep(sw: Ptr[SandWorld], cx: I32, floor_y: I32, scale_pct: I32, seed: U32) -> Void
+  sc = iclamp(scale_pct, 45, 115)
+  # Scale horizontal & vertical citadel extents cleanly to fit viewport
+  tw = (90 * sc) / 100
+  keep_w = (120 * sc) / 100
+  tow_h = (250 * sc) / 100
+  keep_h = (182 * sc) / 100
+  # Stone foundation pad under castle
+  fill_world_rect(sw, cx - keep_w - tw, floor_y, cx + keep_w + tw, floor_y + 24, mat_stone, seed ^ 10)
+  # Left & right stone towers
+  fill_world_rect(sw, cx - keep_w - tw, floor_y - tow_h, cx - keep_w, floor_y, mat_stone, seed ^ 44)
+  fill_world_rect(sw, cx + keep_w, floor_y - tow_h, cx + keep_w + tw, floor_y, mat_stone, seed ^ 55)
+  fill_world_rect(sw, cx - keep_w - tw + 12, floor_y - tow_h + 36, cx - keep_w - 12, floor_y - 24, mat_empty, seed ^ 66)
+  fill_world_rect(sw, cx + keep_w + 12, floor_y - tow_h + 36, cx + keep_w + tw - 12, floor_y - 24, mat_empty, seed ^ 77)
+  # Central keep + wooden mezzanine + powder vaults + oil drums + acid cistern
+  fill_world_rect(sw, cx - keep_w, floor_y - keep_h, cx + keep_w, floor_y, mat_stone, seed ^ 88)
+  fill_world_rect(sw, cx - keep_w + 14, floor_y - keep_h + 18, cx + keep_w - 14, floor_y - 12, mat_empty, seed ^ 99)
+  mid_h = (90 * sc) / 100
+  fill_world_rect(sw, cx - keep_w + 14, floor_y - mid_h - 12, cx + keep_w - 14, floor_y - mid_h, mat_wood, seed ^ 101)
+  fill_world_rect(sw, cx - (keep_w * 3) / 5, floor_y - mid_h, cx + (keep_w * 3) / 5, floor_y - 14, mat_powder, seed ^ 202)
+  fill_world_rect(sw, cx - keep_w - tw + 22, floor_y - mid_h, cx - keep_w - 22, floor_y - 28, mat_powder, seed ^ 303)
+  fill_world_rect(sw, cx + keep_w + 22, floor_y - mid_h, cx + keep_w + tw - 22, floor_y - 28, mat_oil, seed ^ 404)
+  fill_world_rect(sw, cx - keep_w / 3, floor_y - keep_h + 22, cx + keep_w / 3, floor_y - mid_h - 16, mat_powder, seed ^ 505)
+  # Perched sand trap & acid cauldron held on wooden bridges above keep
+  tray_y = floor_y - keep_h - 14
+  fill_world_rect(sw, cx - keep_w + 18, tray_y, cx - 22, tray_y + 8, mat_wood, seed ^ 601)
+  fill_world_rect(sw, cx - keep_w + 18, tray_y - 42, cx - 22, tray_y, mat_sand, seed ^ 606)
+  fill_world_rect(sw, cx + 22, tray_y, cx + keep_w - 18, tray_y + 8, mat_stone, seed ^ 701)
+  fill_world_rect(sw, cx + 22, tray_y - 34, cx + 28, tray_y, mat_stone, seed ^ 702)
+  fill_world_rect(sw, cx + keep_w - 24, tray_y - 34, cx + keep_w - 18, tray_y, mat_stone, seed ^ 703)
+  fill_world_rect(sw, cx + 28, tray_y - 32, cx + keep_w - 24, tray_y, mat_acid, seed ^ 707)
+  # Crenellations + center wood gate
+  tx = cx - keep_w - tw
+  while tx <= cx + keep_w + tw - 18
+    fill_world_rect(sw, tx, floor_y - tow_h - 18, tx + 18, floor_y - tow_h, mat_stone, seed ^ 808)
+    tx += 36
+  end
+  fill_world_rect(sw, cx - 20, floor_y - 48, cx + 20, floor_y, mat_wood, seed ^ 909)
+end
+
+@[nogc]
+def plant_tree(sw: Ptr[SandWorld], tx: I32, gy: I32, seed: U32) -> Void
+  th = 24 + (seed & 15).to_i32
+  lean: I32 = 0
+  if (seed & 3) == 1
+    lean = 1
+  elsif (seed & 3) == 2
+    lean = -1
+  end
+  # Trunk (3px wide with slight organic lean)
+  for y in 0..th
+    px = tx + (lean * y.to_i32) / 14
+    py = gy - y.to_i32
+    fill_world_rect(sw, px - 1, py, px + 2, py + 1, mat_wood, seed ^ y.to_u32)
+  end
+  # Leaf foliage crown (tagged with flag_alt for botanical shader)
+  top_x = tx + (lean * th) / 14
+  top_y = gy - th
+  cr = 10 + ((seed >> 4) & 7).to_i32
+  dy = -cr
+  while dy <= cr / 2
+    dx = -cr
+    while dx <= cr
+      if dx * dx + dy * dy * 2 <= cr * cr and in_bounds(sw, top_x + dx, top_y + dy)
+        s = fast_hash(seed ^ (dx * 31337 ^ dy * 97).to_u32)
+        if (s & 3) != 0
+          lc = make_cell(mat_wood, s)
+          lc.shade = lc.shade | flag_alt
+          sw.cells[idx_of(sw, top_x + dx, top_y + dy)] = lc
+        end
+      end
+      dx += 1
+    end
+    dy += 1
+  end
+end
+
+@[nogc]
+def stamp_sky_island(sw: Ptr[SandWorld], cx: I32, cy: I32, rx: I32, ry: I32, top_kind: U8, seed: U32) -> Void
+  dy = -ry
+  while dy <= ry
+    dx = -rx
+    while dx <= rx
+      if !in_bounds(sw, cx + dx, cy + dy)
+        dx += 1
+        next
+      end
+      # Flat-topped tapered rocky hull
+      nx = (dx * 100) / (rx + 1)
+      ny = (dy * 100) / (ry + 1)
+      if dy < 0
+        if dx * dx * ry * ry + dy * dy * rx * rx <= rx * rx * ry * ry
+          if iabs(dx) < rx / 2 and dy > -ry / 2
+            sw.cells[idx_of(sw, cx + dx, cy + dy)] = make_cell(top_kind, fast_hash(seed ^ (dx + dy * 99).to_u32))
+          end
+        end
+      elsif nx * nx + ny * ny * 11 / 10 <= 10000
+        s = fast_hash(seed ^ (dx * 19349663 ^ dy * 73856093).to_u32)
+        kind = mat_stone
+        if dy <= 4 and iabs(dx) < (rx * 3) / 4
+          kind = mat_sand
+        end
+        sw.cells[idx_of(sw, cx + dx, cy + dy)] = make_cell(kind, s)
+      end
+      dx += 1
+    end
+    dy += 1
+  end
+end
+
+@[nogc]
+def generate_world_nogc(sw: Ptr[SandWorld], seed: U32, clear_first: Bool) -> Void
+  sw.world_seed = seed
+  if clear_first
+    for i in 0..(sw.w * sw.h).to_usize
+      sw.cells[i] = Cell.zero()
+      sw.cells[i].temp = 22
+    end
+  end
+  w = sw.w
+  h = sw.h
+  if w > 4096
+    w = 4096
+  end
+
+  # Place procedural Citadel terrace and distant Volcano & Lake basin without overlapping
+  h1 = fast_hash(seed ^ 0xA511E9B3.to_u32)
+  castle_cx = (w * 28) / 100 + (h1 % ((w * 44) / 100 + 1).to_u32).to_i32
+  volcano_cx = (w * 78) / 100
+  lake_cx = (w * 56) / 100
+  if castle_cx > w / 2
+    volcano_cx = (w * 18) / 100
+    lake_cx = (w * 42) / 100
+  end
+
+  terr_y = iclamp((h * 56) / 100, h / 3, h - 96)
+  water_y = iclamp((h * 60) / 100, h / 3, h - 80)
+
+  surf_y = StaticArray[I32, 4096].zero()
+  for xi in 0..w
+    x = xi.to_i32
+    n1 = noise1d(x, 8, seed ^ 0x1111) - 128
+    n2 = noise1d(x, 6, seed ^ 0x2222) - 128
+    n3 = noise1d(x, 4, seed ^ 0x3333) - 128
+    sy = (h * 49) / 100 + (n1 * h) / 620 + (n2 * h) / 1500 + (n3 * h) / 4200
+
+    # Smooth plateau terrace around procedural Citadel
+    cdx = iabs(x - castle_cx)
+    keep_span = iclamp(w / 10, 90, 210)
+    if cdx < keep_span
+      sy = terr_y
+    elsif cdx < keep_span + 80
+      t = cdx - keep_span
+      sy = terr_y + ((sy - terr_y) * t) / 80
+    end
+
+    # Volcanic cone + molten caldera crater
+    vdx = iabs(x - volcano_cx)
+    v_span = iclamp(w / 11, 75, 175)
+    c_rad = iclamp(w / 42, 18, 46)
+    if vdx < v_span
+      peak_y = terr_y - (h * 22) / 100
+      if vdx < c_rad
+        sy = peak_y + (c_rad - vdx) / 2 + 18
+      else
+        t = vdx - c_rad
+        ridge = peak_y + (t * (sy - peak_y)) / (v_span - c_rad + 1)
+        if ridge < sy
+          sy = ridge
+        end
+      end
+    end
+
+    # Flooded lake basin
+    ldx = iabs(x - lake_cx)
+    l_span = iclamp(w / 13, 60, 145)
+    if ldx < l_span
+      depth = ((l_span - ldx) * (h / 8)) / l_span
+      basin_y = water_y + depth
+      if basin_y > sy
+        sy = basin_y
+      end
+    end
+
+    surf_y[xi] = iclamp(sy, 64, h - 42)
+  end
+
+  # Fill subterranean strata, cave systems, aquifers, oil/acid/powder seams, and magma chambers
+  magma_y = (h * 82) / 100
+  c_rad_v = iclamp(w / 42, 18, 46)
+  v_pipe = iclamp(c_rad_v / 3, 6, 16)
+  for y_i in 0..h
+    y = y_i.to_i32
+    for x_i in 0..w
+      x = x_i.to_i32
+      sy = surf_y[x_i]
+      s = fast_hash(seed ^ (x * 1315423911 ^ y * 2654435761).to_u32)
+
+      # Surface volcano crater & chimney
+      vdx = iabs(x - volcano_cx)
+      if vdx < c_rad_v and y >= sy - 10 and y <= surf_y[(volcano_cx - c_rad_v).to_usize] + 45
+        if y >= sy
+          sw.cells[idx_of(sw, x, y)] = make_cell(mat_lava, s)
+          next
+        elsif (s & 15) == 0 and y >= sy - 8
+          sw.cells[idx_of(sw, x, y)] = make_cell(mat_fire, s)
+          next
+        end
+      end
+
+      # Surface lake water
+      if iabs(x - lake_cx) < iclamp(w / 13, 60, 145) and y >= water_y and y < sy
+        sw.cells[idx_of(sw, x, y)] = make_cell(mat_water, s)
+        next
+      end
+
+      if y < sy
+        next
+      end
+
+      # Bedrock crust along bottom rim
+      if y >= h - 18
+        sw.cells[idx_of(sw, x, y)] = make_cell(mat_stone, s)
+        next
+      end
+
+      # Magma vent inside volcano directly down into caverns
+      if vdx < v_pipe and y >= sy
+        sw.cells[idx_of(sw, x, y)] = make_cell(mat_lava, s)
+        next
+      end
+
+      # Subterranean caverns via 2-octave 2D noise
+      n6 = noise2d(x, y, 6, seed ^ 0x4444)
+      n5 = noise2d(x, y, 5, seed ^ 0x5555)
+      cave = (n6 * 2 + n5) / 3
+      depth = y - sy
+
+      # Surface dunes & sandstone pockets
+      biome = noise1d(x, 7, seed ^ 0x8888)
+      if depth < 24 and biome > 142 and iabs(x - castle_cx) > iclamp(w / 10, 90, 210) and vdx > c_rad_v + 24
+        sw.cells[idx_of(sw, x, y)] = make_cell(mat_sand, s)
+        next
+      end
+
+      cave_thresh: I32 = 148
+      if depth < 30
+        cave_thresh = 178
+      end
+      if cave > cave_thresh
+        pock = noise2d(x, y, 7, seed ^ 0x6666)
+        if y > magma_y
+          sw.cells[idx_of(sw, x, y)] = make_cell(mat_lava, s)
+        elsif y > (h * 66) / 100 and pock > 170
+          sw.cells[idx_of(sw, x, y)] = make_cell(mat_acid, s)
+        elsif y > (h * 58) / 100 and pock < 76
+          sw.cells[idx_of(sw, x, y)] = make_cell(mat_oil, s)
+        elsif y > (h * 62) / 100 and pock >= 100 and pock <= 132
+          sw.cells[idx_of(sw, x, y)] = make_cell(mat_water, s)
+        end
+        next
+      end
+
+      # Embedded gunpowder pockets in cavern walls and volcanic basalt near magma/vents
+      seam = noise2d(x, y, 4, seed ^ 0x7777)
+      if depth > 28 and seam > 218
+        sw.cells[idx_of(sw, x, y)] = make_cell(mat_powder, s)
+      else
+        stc = make_cell(mat_stone, s)
+        basalt_y = magma_y - 24 + ((seam - 128) / 4) + ((n6 - 128) / 3)
+        if y >= basalt_y or vdx < v_pipe + 18 + ((n5 & 15) / 2)
+          stc.shade = stc.shade | flag_alt
+        end
+        sw.cells[idx_of(sw, x, y)] = stc
+      end
+    end
+  end
+
+  # Procedural surface forest trees across temperate regions
+  tx: I32 = 32
+  c_keep_clear = iclamp(w / 10, 90, 210) + 25
+  v_clear = iclamp(w / 11, 75, 175)
+  while tx < w - 32
+    ts = fast_hash(seed ^ (tx * 0x27D4EB2D).to_u32)
+    b = noise1d(tx, 7, seed ^ 0x8888)
+    sy = surf_y[tx.to_usize]
+    if b <= 148 and sy < water_y - 4 and iabs(tx - castle_cx) > c_keep_clear and iabs(tx - volcano_cx) > v_clear
+      plant_tree(sw, tx, sy - 1, ts)
+      tx += 34 + (ts & 31).to_i32
+    else
+      tx += 28
+    end
+  end
+
+  # Floating sky islands with perched resources (Acid, Oil, Powder)
+  if w >= 520 and h >= 360
+    ix1 = iclamp((w * 20) / 100, 70, w - 70)
+    iy1 = iclamp((h * 22) / 100, 60, h / 2)
+    ix2 = iclamp((w * 80) / 100, 70, w - 70)
+    iy2 = iclamp((h * 20) / 100, 60, h / 2)
+    stamp_sky_island(sw, ix1, iy1, iclamp(w / 22, 34, 72), iclamp(h / 28, 18, 36), mat_oil, seed ^ 0x9191)
+    stamp_sky_island(sw, ix2, iy2, iclamp(w / 24, 32, 66), iclamp(h / 30, 16, 34), mat_acid, seed ^ 0x9292)
+  end
+
+  # Stamp integrated procedural Citadel onto carved plateau
+  keep_sc = iclamp((w * 100) / 1920, 48, 100)
+  stamp_keep(sw, castle_cx, terr_y, keep_sc, seed ^ 0xC001)
+  wake_all_chunks(sw)
+end
+
+@[nogc]
+def build_castle(sw: Ptr[SandWorld], clear_first: Bool) -> Void
+  if clear_first
+    for i in 0..(sw.w * sw.h).to_usize
+      sw.cells[i] = Cell.zero()
+      sw.cells[i].temp = 22
+    end
+  end
+  w = sw.w
+  h = sw.h
+  floor_y = h - 72
+  cx = w / 2
+  fill_world_rect(sw, 0, floor_y, w, h, mat_stone, 11)
+  fill_world_rect(sw, 40, floor_y + 10, cx - 220, floor_y + 52, mat_water, 22)
+  fill_world_rect(sw, cx + 220, floor_y + 10, w - 40, floor_y + 52, mat_lava, 33)
+  stamp_keep(sw, cx, floor_y, 100, 44)
+  wake_all_chunks(sw)
+end
+
+@[nogc]
+def buf_push_bytes(buf: Ptr[U8], len: Ptr[Usize], cap: Usize, txt: Ptr[U8], tlen: Usize) -> Void
+  i: Usize = 0
+  while i < tlen and len.* < cap
+    buf[len.*] = txt[i]
+    len.* = len.* + 1
+    i += 1
+  end
+end
+
+@[nogc]
+def buf_push_i64(buf: Ptr[U8], len: Ptr[Usize], cap: Usize, v: I64) -> Void
+  if v == 0
+    if len.* < cap
+      buf[len.*] = '0'
+      len.* = len.* + 1
+    end
+    return
+  end
+  tmp = StaticArray[U8, 24].zero()
+  n = v
+  if n < 0
+    if len.* < cap
+      buf[len.*] = '-'
+      len.* = len.* + 1
+    end
+    n = -n
+  end
+  k: Usize = 0
+  while n > 0
+    tmp[k] = ('0'.to_i64 + (n % 10)).to_u8
+    n /= 10
+    k += 1
+  end
+  while k > 0
+    k -= 1
+    if len.* < cap
+      buf[len.*] = tmp[k]
+      len.* = len.* + 1
+    end
+  end
+end
+
+@[nogc]
+def mat_label(k: U8) -> String
+  match k
+  when 1
+    "SAND"
+  when 2
+    "WATER"
+  when 3
+    "OIL"
+  when 4
+    "FIRE"
+  when 5
+    "ACID"
+  when 6
+    "SMOKE"
+  when 7
+    "POWDER"
+  when 8
+    "STONE"
+  when 9
+    "WOOD"
+  when 10
+    "LAVA"
+  when 11
+    "STEAM"
+  else
+    "EMPTY"
+  end
+end
+
+@[nogc]
+def tool_label(t: U8) -> String
+  match t
+  when 0
+    "PAINT"
+  when 1
+    "BOMB"
+  when 2
+    "TORNADO"
+  when 3
+    "VORTEX"
+  when 4
+    "B.HOLE"
+  when 5
+    "REPULSE"
+  when 6
+    "METEOR"
+  when 7
+    "BOLT"
+  when 8
+    "ERUPT"
+  else
+    "CLR FX"
+  end
+end
+
+@[nogc]
+def tool_swatch_color(t: U8) -> Color
+  match t
+  when 0
+    col.rgba(120, 210, 140, 255)
+  when 1
+    col.rgba(255, 130, 60, 255)
+  when 2
+    col.rgba(170, 225, 255, 255)
+  when 3
+    col.rgba(75, 235, 210, 255)
+  when 4
+    col.rgba(165, 85, 255, 255)
+  when 5
+    col.rgba(95, 195, 255, 255)
+  when 6
+    col.rgba(255, 90, 35, 255)
+  when 7
+    col.rgba(160, 220, 255, 255)
+  when 8
+    col.rgba(255, 70, 20, 255)
+  else
+    col.rgba(220, 90, 110, 255)
+  end
+end
+
+@[nogc]
+def draw_hud_nogc(c: Ptr[Canvas], sw: Ptr[SandWorld], sel: U8, tool: U8, brush_r: I32, fps: I32, sim_us: I64, n_threads: I32, paused: Bool, cam: CameraState, inp: ev.WinInput) -> Void
+  bar_w = math.min_i64((sw.w - 20).to_i64, 874).to_i32
+  bar = cvs.rect_new(10, 10, bar_w, 38)
+  no_border = col.rgba(0, 0, 0, 0)
+  cvs.canvas_fill_rounded_rect(c, bar, 10, col.rgba(14, 18, 28, 218), 1, col.rgba(48, 60, 88, 220))
+  sw_x: I32 = 18
+  for mi in 1..mat_count
+    box = cvs.rect_new(sw_x, 16, 74, 26)
+    bg = col.rgba(28, 34, 48, 255)
+    bcol = no_border
+    bw: I32 = 0
+    if tool == tool_paint and sel == mi.to_u8
+      bg = col.rgba(68, 86, 128, 255)
+      bcol = col.rgba(140, 175, 240, 255)
+      bw = 1
+    end
+    cvs.canvas_fill_rounded_rect(c, box, 4, bg, bw, bcol)
+    swatch = col.argb_to_color(cell_rgb(make_cell(mi.to_u8, 7), sw.tick))
+    cvs.canvas_fill_rounded_rect(c, cvs.rect_new(sw_x + 5, 22, 14, 14), 2, swatch, 0, no_border)
+    nm = mat_label(mi.to_u8)
+    cvs.canvas_draw_text_raw_px(c, sw_x + 23, 25, nm.cstr, nm.len, 8, false, col.rgba(232, 238, 248, 255))
+    sw_x += 78
+  end
+
+  # Second bar: Chaos & Simulation Tools (Paint, Bomb, Tornado, Vortex, Black Hole, Repulsor, Meteor, Bolt, Erupt, Clear FX)
+  tbar = cvs.rect_new(10, 52, 754, 30)
+  cvs.canvas_fill_rounded_rect(c, tbar, 8, col.rgba(14, 18, 28, 212), 1, col.rgba(42, 54, 80, 200))
+  tx: I32 = 16
+  for ti in 0..(tool_count + 1)
+    tbox = cvs.rect_new(tx, 56, 70, 22)
+    tbg = col.rgba(26, 32, 46, 255)
+    tbcol = no_border
+    tbw: I32 = 0
+    if ti < tool_count and tool == ti.to_u8
+      tbg = col.rgba(72, 62, 128, 255)
+      tbcol = col.rgba(170, 150, 255, 255)
+      tbw = 1
+    end
+    cvs.canvas_fill_rounded_rect(c, tbox, 4, tbg, tbw, tbcol)
+    cvs.canvas_fill_rounded_rect(c, cvs.rect_new(tx + 4, 62, 9, 10), 2, tool_swatch_color(ti.to_u8), 0, no_border)
+    tnm = tool_label(ti.to_u8)
+    cvs.canvas_draw_text_raw_px(c, tx + 16, 63, tnm.cstr, tnm.len, 8, false, col.rgba(230, 236, 248, 255))
+    tx += 74
+  end
+
+  if inp.mouse_inside and inp.mouse_y > 86
+    cr_rad = iclamp((brush_r.to_f64 * cam.zoom).to_i32, 3, 180)
+    ring = tool_swatch_color(tool)
+    if tool == tool_paint
+      ring = col.argb_to_color(cell_rgb(make_cell(sel, 7), sw.tick))
+    end
+    cvs.canvas_draw_line_aa(c, inp.mouse_x - cr_rad, inp.mouse_y, inp.mouse_x + cr_rad, inp.mouse_y, 1.2.to_f32, col.color_with_alpha(ring, 165))
+    cvs.canvas_draw_line_aa(c, inp.mouse_x, inp.mouse_y - cr_rad, inp.mouse_x, inp.mouse_y + cr_rad, 1.2.to_f32, col.color_with_alpha(ring, 165))
+  end
+
+  stat_x = sw.w - 498
+  stat_y: I32 = 54
+  if stat_x < 772
+    stat_x = 10
+    stat_y = 86
+  end
+  stat_box = cvs.rect_new(stat_x, stat_y, 488, 24)
+  cvs.canvas_fill_rounded_rect(c, stat_box, 6, col.rgba(12, 16, 24, 210), 1, col.rgba(40, 52, 76, 180))
+  tb = StaticArray[U8, 128].zero()
+  tl: Usize = 0
+  buf_push_i64(&tb[0], &tl, 128, sw.w.to_i64)
+  buf_push_bytes(&tb[0], &tl, 128, "x", 1)
+  buf_push_i64(&tb[0], &tl, 128, sw.h.to_i64)
+  buf_push_bytes(&tb[0], &tl, 128, " ", 1)
+  buf_push_i64(&tb[0], &tl, 128, fps.to_i64)
+  buf_push_bytes(&tb[0], &tl, 128, "fps ", 4)
+  buf_push_i64(&tb[0], &tl, 128, sim_us / 1000)
+  buf_push_bytes(&tb[0], &tl, 128, ".", 1)
+  buf_push_i64(&tb[0], &tl, 128, (sim_us % 1000) / 100)
+  buf_push_bytes(&tb[0], &tl, 128, "ms ", 3)
+  buf_push_i64(&tb[0], &tl, 128, n_threads.to_i64)
+  buf_push_bytes(&tb[0], &tl, 128, "T Z=", 4)
+  z10 = (cam.zoom * 10.0 + 0.5).to_i64
+  buf_push_i64(&tb[0], &tl, 128, z10 / 10)
+  buf_push_bytes(&tb[0], &tl, 128, ".", 1)
+  buf_push_i64(&tb[0], &tl, 128, z10 % 10)
+  buf_push_bytes(&tb[0], &tl, 128, "x FX=", 5)
+  buf_push_i64(&tb[0], &tl, 128, sw.anom_count.to_i64)
+  buf_push_bytes(&tb[0], &tl, 128, " ", 1)
+  if paused
+    buf_push_bytes(&tb[0], &tl, 128, "[PAUSED]", 8)
+  else
+    buf_push_bytes(&tb[0], &tl, 128, "R=", 2)
+    buf_push_i64(&tb[0], &tl, 128, brush_r.to_i64)
+  end
+  cvs.canvas_draw_text_raw_px(c, stat_x + 10, stat_y + 8, &tb[0], tl, 8, false, col.rgba(214, 232, 255, 255))
+end
+
+def alloc_world(w: I32, h: I32) -> Ptr[SandWorld]
+  sw = Heap.alloc[SandWorld]()
+  sw.w = w
+  sw.h = h
+  sw.nx = (w + chunk_sz - 1) / chunk_sz
+  sw.ny = (h + chunk_sz - 1) / chunk_sz
+  sw.lw = (w + light_tile - 1) / light_tile
+  sw.lh = (h + light_tile - 1) / light_tile
+  sw.total_chunks = sw.nx * sw.ny
+  sw.anom_count = 0
+  sw.world_seed = 1337
+  sw.anomalies = StaticArray[Anomaly, 16].zero()
+  sw.rings = StaticArray[ShockRing, 16].zero()
+  sw.bolts = StaticArray[BoltArc, 8].zero()
+  sw.cells = Heap.alloc_slice[Cell]((w * h).to_usize)
+  sw.dirty_cur = Heap.alloc_slice[U8](sw.total_chunks.to_usize)
+  sw.dirty_next = Heap.alloc_slice[U8](sw.total_chunks.to_usize)
+  ltot = (sw.lw * sw.lh).to_usize
+  sw.light_e = Heap.alloc_slice[LightRGB](ltot)
+  sw.light_tmp = Heap.alloc_slice[LightRGB](ltot)
+  sw.light_out = Heap.alloc_slice[LightRGB](ltot)
+  for i in 0..ltot
+    sw.light_e[i] = LightRGB.zero()
+    sw.light_tmp[i] = LightRGB.zero()
+    sw.light_out[i] = LightRGB.zero()
+  end
+  sw.tick = 0
+  sw.active_cells = 0
+  generate_world_nogc(sw, sw.world_seed, true)
+  sw
+end
+
+def free_world(sw: Ptr[SandWorld]) -> Void
+  Heap.free_slice(sw.cells)
+  Heap.free_slice(sw.dirty_cur)
+  Heap.free_slice(sw.dirty_next)
+  Heap.free_slice(sw.light_e)
+  Heap.free_slice(sw.light_tmp)
+  Heap.free_slice(sw.light_out)
+  Heap.free(sw)
+end
+
+@[nogc]
+def resize_world_nogc(sw: Ptr[SandWorld], nw: I32, nh: I32) -> Void
+  if nw <= 0 or nh <= 0 or (nw == sw.w and nh == sw.h)
+    return
+  end
+  ncells = Heap.alloc_slice[Cell]((nw * nh).to_usize)
+  nnx = (nw + chunk_sz - 1) / chunk_sz
+  nny = (nh + chunk_sz - 1) / chunk_sz
+  nlw = (nw + light_tile - 1) / light_tile
+  nlh = (nh + light_tile - 1) / light_tile
+  nltot = (nlw * nlh).to_usize
+  nd0 = Heap.alloc_slice[U8]((nnx * nny).to_usize)
+  nd1 = Heap.alloc_slice[U8]((nnx * nny).to_usize)
+  nle = Heap.alloc_slice[LightRGB](nltot)
+  nlt = Heap.alloc_slice[LightRGB](nltot)
+  nlo = Heap.alloc_slice[LightRGB](nltot)
+  for i in 0..(nw * nh).to_usize
+    ncells[i] = Cell.zero()
+    ncells[i].temp = 22
+  end
+  for i in 0..nltot
+    nle[i] = LightRGB.zero()
+    nlt[i] = LightRGB.zero()
+    nlo[i] = LightRGB.zero()
+  end
+  cw = math.min_i64(sw.w.to_i64, nw.to_i64).to_i32
+  ch = math.min_i64(sw.h.to_i64, nh.to_i64).to_i32
+  for y in 0..ch
+    for x in 0..cw
+      ncells[(y * nw + x).to_usize] = sw.cells[(y * sw.w + x).to_usize]
+    end
+  end
+  Heap.free_slice(sw.cells)
+  Heap.free_slice(sw.dirty_cur)
+  Heap.free_slice(sw.dirty_next)
+  Heap.free_slice(sw.light_e)
+  Heap.free_slice(sw.light_tmp)
+  Heap.free_slice(sw.light_out)
+  sw.cells = ncells
+  sw.dirty_cur = nd0
+  sw.dirty_next = nd1
+  sw.light_e = nle
+  sw.light_tmp = nlt
+  sw.light_out = nlo
+  sw.w = nw
+  sw.h = nh
+  sw.nx = nnx
+  sw.ny = nny
+  sw.lw = nlw
+  sw.lh = nlh
+  sw.total_chunks = nnx * nny
+  wake_all_chunks(sw)
+end
+
+@[nogc]
+def handle_key_nogc(
+    ch: U8,
+    sw: Ptr[SandWorld],
+    sel: Ptr[U8],
+    tool: Ptr[U8],
+    brush_r: Ptr[I32],
+    cam: Ptr[CameraState],
+    paused: Ptr[Bool],
+    show_hud: Ptr[Bool],
+    want_quit: Ptr[Bool]
+  ) -> Void
+  if ch == 'q' or ch == 'Q'
+    want_quit.* = true
+  elsif ch == ' '
+    paused.* = !paused.*
+  elsif ch == 'h' or ch == 'H'
+    show_hud.* = !show_hud.*
+  elsif ch == 'r' or ch == 'R'
+    clear_anomalies(sw)
+    cam_reset(cam)
+    next_seed = fast_hash(sw.world_seed ^ 0x9E3779B9.to_u32 ^ sw.tick)
+    generate_world_nogc(sw, next_seed, true)
+    paused.* = false
+  elsif ch == 'x' or ch == 'X'
+    clear_anomalies(sw)
+    for i in 0..(sw.w * sw.h).to_usize
+      sw.cells[i] = Cell.zero()
+      sw.cells[i].temp = 22
+    end
+    wake_all_chunks(sw)
+  elsif ch == 'c' or ch == 'C'
+    build_castle(sw, true)
+  elsif ch == 'z' or ch == 'Z'
+    cam_reset(cam)
+  elsif ch == 'n' or ch == 'N'
+    clear_anomalies(sw)
+  elsif ch == 'p' or ch == 'P'
+    tool.* = tool_paint
+  elsif ch == 't' or ch == 'T'
+    tool.* = tool_tornado
+  elsif ch == 'v' or ch == 'V'
+    tool.* = tool_vortex
+  elsif ch == 'b' or ch == 'B'
+    tool.* = tool_black_hole
+  elsif ch == 'g' or ch == 'G'
+    tool.* = tool_repulsor
+  elsif ch == 'm' or ch == 'M'
+    tool.* = tool_meteor
+  elsif ch == 'l' or ch == 'L'
+    tool.* = tool_lightning
+  elsif ch == 'k' or ch == 'K'
+    tool.* = tool_erupt
+  elsif ch == '['
+    brush_r.* = iclamp(brush_r.* - 2, 2, 64)
+  elsif ch == ']'
+    brush_r.* = iclamp(brush_r.* + 2, 2, 64)
+  elsif ch == 'e' or ch == 'E'
+    for k in 0..6
+      bx = 160 + ((sw.tick.to_i32 * 97 + k.to_i32 * 241) % (sw.w - 320))
+      stamp_brush(sw, bx, 95 + (k & 1).to_i32 * 40, 14, mat_powder, sw.tick + k.to_u32)
+      stamp_brush(sw, bx, 82 + (k & 1).to_i32 * 40, 8, mat_fire, sw.tick + k.to_u32)
+    end
+  elsif ch >= '1' and ch <= '9'
+    sel.* = (ch - '0').to_u8
+    tool.* = tool_paint
+  elsif ch == '0'
+    sel.* = mat_lava
+    tool.* = tool_paint
+  elsif ch == '-'
+    sel.* = mat_steam
+    tool.* = tool_paint
+  elsif ch == '='
+    sel.* = mat_empty
+    tool.* = tool_paint
+  end
+end
+
+@[nogc]
+def tick_window_frame_nogc(
+    wptr: Ptr[win.Window],
+    pool: SandPool,
+    sw: Ptr[SandWorld],
+    sel: Ptr[U8],
+    tool: Ptr[U8],
+    brush_r: Ptr[I32],
+    cam: Ptr[CameraState],
+    mmb_drag: Ptr[I32],
+    grab_idx: Ptr[I32],
+    paused: Ptr[Bool],
+    show_hud: Ptr[Bool],
+    want_quit: Ptr[Bool],
+    user_edited: Ptr[Bool],
+    castle_mode: Bool,
+    fps: I32,
+    sim_us: Ptr[I64]
+  ) -> Bool
+  win.window_begin_frame_input(wptr)
+  if !win.window_pump_events(wptr, 0) or win.window_is_closed(wptr)
+    return false
+  end
+  inp = win.window_input(wptr)
+  if inp.escape_pressed
+    return false
+  end
+  if inp.f11_pressed
+    win.window_set_fullscreen(wptr, !win.window_is_fullscreen(wptr))
+  end
+  for ki in 0..inp.key_char_count
+    ch = inp.key_chars[ki]
+    if ch == 'f' or ch == 'F'
+      win.window_set_fullscreen(wptr, !win.window_is_fullscreen(wptr))
+    else
+      handle_key_nogc(ch, sw, sel, tool, brush_r, cam, paused, show_hud, want_quit)
+    end
+  end
+  if inp.backspace_count > 0
+    clear_anomalies(sw)
+    for i in 0..(sw.w * sw.h).to_usize
+      sw.cells[i] = Cell.zero()
+      sw.cells[i].temp = 22
+    end
+    wake_all_chunks(sw)
+  end
+  if want_quit.*
+    return false
+  end
+
+  pb = win.window_pixel_buffer(wptr)
+  p_opt = pb.pixels
+  if p_opt == nil or pb.width <= 0 or pb.height <= 0
+    return true
+  end
+  if pb.width != sw.w or pb.height != sw.h
+    was_early = !user_edited.* and sw.tick <= 240
+    resize_world_nogc(sw, pb.width, pb.height)
+    if was_early
+      if castle_mode
+        build_castle(sw, true)
+      else
+        generate_world_nogc(sw, sw.world_seed, true)
+      end
+    end
+    cam_clamp(cam, sw.w, sw.h)
+  end
+
+  # Mouse wheel: zoom toward cursor by default; Shift+Wheel resizes brush radius
+  if inp.scroll_y != 0
+    if inp.shift_down
+      brush_r.* = iclamp(brush_r.* - inp.scroll_y * 2, 2, 64)
+    else
+      cam_zoom_at(cam, sw.w, sw.h, inp.mouse_x, inp.mouse_y, inp.scroll_y)
+    end
+  end
+
+  # Pan while zoomed with Middle-drag or Alt+Left-drag
+  panning = (inp.middle_down and cam.zoom > 1.001) or (inp.alt_down and inp.mouse_down)
+  if inp.middle_pressed
+    mmb_drag.* = 0
+  end
+  if panning
+    mmb_drag.* = mmb_drag.* + iabs(inp.mouse_dx) + iabs(inp.mouse_dy)
+    if inp.mouse_dx != 0 or inp.mouse_dy != 0
+      cam.x = cam.x - inp.mouse_dx.to_f64 / cam.zoom
+      cam.y = cam.y - inp.mouse_dy.to_f64 / cam.zoom
+      cam_clamp(cam, sw.w, sw.h)
+    end
+  end
+
+  wx1 = screen_to_world_x(cam.*, inp.mouse_x, sw.w)
+  wy1 = screen_to_world_y(cam.*, inp.mouse_y, sw.h)
+  wx0 = screen_to_world_x(cam.*, inp.mouse_x - inp.mouse_dx, sw.w)
+  wy0 = screen_to_world_y(cam.*, inp.mouse_y - inp.mouse_dy, sw.h)
+
+  hud_mat_hit = show_hud.* and inp.mouse_pressed and inp.mouse_y >= 10 and inp.mouse_y <= 48
+  hud_tool_hit = show_hud.* and inp.mouse_pressed and inp.mouse_y >= 52 and inp.mouse_y <= 82 and inp.mouse_x >= 16 and inp.mouse_x <= 758
+  if hud_mat_hit
+    idx = (inp.mouse_x - 18) / 78 + 1
+    if idx >= 1 and idx < mat_count
+      sel.* = idx.to_u8
+      tool.* = tool_paint
+    end
+  elsif hud_tool_hit
+    tidx = (inp.mouse_x - 16) / 74
+    if tidx >= 0 and tidx < tool_count
+      tool.* = tidx.to_u8
+    elsif tidx == tool_count
+      clear_anomalies(sw)
+    end
+  elsif !inp.alt_down
+    if inp.mouse_down
+      user_edited.* = true
+      if tool.* == tool_paint or inp.shift_down
+        kind = sel.*
+        if inp.shift_down
+          kind = mat_empty
+        end
+        paint_stroke(sw, wx0, wy0, wx1, wy1, brush_r.*, kind, sw.tick)
+      elsif tool.* == tool_bomb
+        if inp.mouse_pressed or (sw.tick & 3) == 0
+          detonate_blast(sw, wx1, wy1, iclamp(brush_r.* + 14, 16, 40), sw.tick ^ 999, ((sw.tick & 1) + 1).to_u8)
+        end
+      elsif tool.* >= tool_tornado and tool.* <= tool_repulsor
+        anom_k: U8 = anom_tornado
+        if tool.* == tool_vortex
+          anom_k = anom_vortex
+        elsif tool.* == tool_black_hole
+          anom_k = anom_black_hole
+        elsif tool.* == tool_repulsor
+          anom_k = anom_repulsor
+        end
+        if inp.mouse_pressed
+          found = find_anomaly_near(sw, wx1, wy1, 28)
+          if found >= 0 and sw.anomalies[found.to_usize].kind == anom_k
+            grab_idx.* = found
+          else
+            spin: I8 = 1
+            if inp.ctrl_down
+              spin = -1
+            end
+            grab_idx.* = add_anomaly(sw, anom_k, wx1, wy1, spin)
+          end
+        elsif grab_idx.* >= 0 and grab_idx.* < sw.anom_count
+          sw.anomalies[grab_idx.*.to_usize].x = iclamp(wx1, 8, sw.w - 9)
+          sw.anomalies[grab_idx.*.to_usize].base_x = iclamp(wx1, 8, sw.w - 9)
+          sw.anomalies[grab_idx.*.to_usize].y = iclamp(wy1, 8, sw.h - 9)
+        end
+      elsif tool.* == tool_meteor
+        if inp.mouse_pressed or (sw.tick & 7) == 0
+          spawn_meteor(sw, wx1, wy1, sw.tick ^ 0x55AA)
+        end
+      elsif tool.* == tool_lightning
+        if inp.mouse_pressed or (sw.tick & 7) == 0
+          spawn_lightning(sw, wx1, wy1, sw.tick ^ 0x77CC)
+        end
+      elsif tool.* == tool_erupt
+        if inp.mouse_pressed or (sw.tick & 3) == 0
+          spawn_eruption(sw, wx1, wy1, sw.tick ^ 0x9933)
+        end
+      end
+    else
+      grab_idx.* = -1
+    end
+
+    if inp.right_pressed or (inp.right_down and !inp.shift_down and !inp.ctrl_down and (sw.tick & 3) == 0)
+      if inp.ctrl_down
+        _ = remove_anomaly_near(sw, wx1, wy1, 56)
+      elsif inp.shift_down
+        paint_stroke(sw, wx0, wy0, wx1, wy1, brush_r.*, mat_empty, sw.tick ^ 77)
+      else
+        detonate_blast(sw, wx1, wy1, iclamp(brush_r.* + 14, 16, 40), sw.tick ^ 999, ((sw.tick & 1) + 1).to_u8)
+      end
+    end
+
+    if inp.middle_released and mmb_drag.* < 6 and in_bounds(sw, wx1, wy1)
+      if inp.ctrl_down
+        detonate_blast(sw, wx1, wy1, 26, sw.tick ^ 444, ((sw.tick & 1) + 1).to_u8)
+      else
+        picked = sw.cells[idx_of(sw, wx1, wy1)].kind
+        if picked != mat_empty
+          sel.* = picked
+          tool.* = tool_paint
+        end
+      end
+    end
+  end
+
+  t0 = time.monotonic_ns()
+  if !paused.*
+    apply_anomalies_pool_nogc(pool, sw)
+    step_world_nogc(pool, sw)
+  end
+  sim_us.* = (time.monotonic_ns() - t0) / 1000
+
+  out_px: Ptr[U32] = p_opt
+  update_lightfield_nogc(pool, sw)
+  pool.set_camera(cam.x, cam.y, cam.zoom)
+  pool.dispatch(1, 0, 1, sw.tick, out_px, pb.width)
+  render_world_effects_pool_nogc(pool, out_px, pb.width, sw, cam.*)
+  if show_hud.*
+    c = cvs.canvas_init(out_px, pb.width, pb.height)
+    render_anomalies_overlay_nogc(&c, sw, cam.*)
+    draw_hud_nogc(&c, sw, sel.*, tool.*, brush_r.*, fps, sim_us.*, pool.slots, paused.*, cam.*, inp)
+  end
+  win.window_present(wptr)
+end
+
+def run_headless_bench(w: I32, h: I32, frames: I32, threads: I32) -> I32
+  sw = alloc_world(w, h)
+  defer free_world(sw)
+  pool = SandPool.new(sw, threads)
+  defer pool.close()
+  px = Heap.alloc_slice[U32]((w * h).to_usize)
+  defer Heap.free_slice(px)
+  # Ignite castle gunpowder chamber cleanly on frame 0
+  detonate_blast(sw, w / 2, h - 110, 14, 1234, 1)
+  step_world_nogc(pool, sw)
+  cam = cam_default()
+  t0 = time.monotonic_ns()
+  fi: I32 = 0
+  while fi < frames
+    step_world_nogc(pool, sw)
+    update_lightfield_nogc(pool, sw)
+    pool.dispatch(1, 0, 1, sw.tick, px.ptr, w)
+    render_world_effects_pool_nogc(pool, px.ptr, w, sw, cam)
+    fi += 1
+  end
+  ns = time.monotonic_ns() - t0
+  ms = ns.to_f64 / 1000000.0
+  fps = frames.to_f64 / (ns.to_f64 / 1000000000.0)
+  puts("hlsand bench: #{w}x#{h} (#{w * h} px) · #{pool.slots}T · #{frames} frames in #{ms} ms (#{fps} fps, active=#{sw.active_cells})")
+  0
+end
+
+def main() -> I32
+  argv = env.args()
+  ap = args.ArgParser.new()
+  ap.set_strict(true)
+  for fl in ["help", "h", "version", "V", "wayland", "x11", "bench", "castle", "fullscreen", "windowed", "W"]
+    ap.register_flag(fl)
+  end
+  for op in ["width", "w", "height", "H", "threads", "T", "frames", "n", "seed"]
+    ap.register_opt(op)
+  end
+  ap.parse(argv, 1)
+  if ap.has_flag("help") or ap.has_flag("h")
+    puts("hlsand #{version} — Multi-threaded 2M-pixel falling-sand thermodynamics sandbox\nUsage: hlsand [--fullscreen|--windowed] [--width 1920] [--height 1080] [--threads N] [--seed N] [--castle] [--wayland|--x11] [--bench -n 240]\nControls: Wheel Zoom | Shift+Wheel or [/] Brush | MMB-Drag/Alt+Drag Pan | Z Reset Zoom | F11/F Fullscreen | LMB Use Tool (P Paint, T Tornado, V Vortex, B BlackHole, G Repulse, M Meteor, L Bolt, K Erupt) | RMB Blast (Ctrl+RMB Del/Supernova FX) | R New World Reset | X/Bksp Clear | C Castle | N Clr FX | H HUD | Q/Esc Quit")
+    return 0
+  elsif ap.has_flag("version") or ap.has_flag("V")
+    puts("hlsand #{version}")
+    return 0
+  end
+  unk = ap.first_unknown()
+  if unk != nil
+    _ = env.args()
+    puts("hlsand: unknown option '#{unk}'")
+    return 1
+  end
+  w = math.clamp_i64(str.parse_i64(ap.get_opt("width") ?? ap.get_opt("w") ?? "1920") ?? 1920, 320, 3840).to_i32
+  h = math.clamp_i64(str.parse_i64(ap.get_opt("height") ?? ap.get_opt("H") ?? "1080") ?? 1080, 240, 2160).to_i32
+  threads = (str.parse_i64(ap.get_opt("threads") ?? ap.get_opt("T") ?? "0") ?? 0).to_i32
+  if ap.has_flag("bench")
+    frames = math.clamp_i64(str.parse_i64(ap.get_opt("frames") ?? ap.get_opt("n") ?? "240") ?? 240, 1, 10000).to_i32
+    return run_headless_bench(w, h, frames, threads)
+  end
+
+  backend = ev.DisplayBackend.auto
+  if ap.has_flag("wayland")
+    backend = ev.DisplayBackend.wayland
+  elsif ap.has_flag("x11")
+    backend = ev.DisplayBackend.x11
+  end
+
+  fullscreen = !ap.has_flag("windowed") and !ap.has_flag("W")
+  wstate = win.window_empty()
+  if !win.window_open_mode(&wstate, "hlsand — Falling Sand Physics", w, h, backend, fullscreen)
+    puts("hlsand: failed to open Wayland or X11 window (pass --bench for headless benchmark)")
+    return 1
+  end
+  defer win.window_close(&wstate)
+
+  init_w = win.window_width(&wstate)
+  init_h = win.window_height(&wstate)
+  if init_w <= 0
+    init_w = w
+  end
+  if init_h <= 0
+    init_h = h
+  end
+
+  castle_mode = ap.has_flag("castle")
+  sw = alloc_world(init_w, init_h)
+  defer free_world(sw)
+  seed_opt = ap.get_opt("seed")
+  if castle_mode
+    build_castle(sw, true)
+  elsif seed_opt != nil
+    s_val = str.parse_i64(seed_opt) ?? 1337
+    generate_world_nogc(sw, s_val.to_u32, true)
+  else
+    generate_world_nogc(sw, time.monotonic_ns().to_u32, true)
+  end
+  pool = SandPool.new(sw, threads)
+  defer pool.close()
+
+  sel: U8 = mat_sand
+  tool: U8 = tool_paint
+  brush_r: I32 = 12
+  cam = cam_default()
+  mmb_drag: I32 = 0
+  grab_idx: I32 = -1
+  paused = false
+  show_hud = true
+  want_quit = false
+  user_edited = false
+  fps: I32 = 0
+  frame_cnt: I32 = 0
+  sim_us: I64 = 0
+  last_fps_t = time.monotonic_ns()
+  while tick_window_frame_nogc(&wstate, pool, sw, &sel, &tool, &brush_r, &cam, &mmb_drag, &grab_idx, &paused, &show_hud, &want_quit, &user_edited, castle_mode, fps, &sim_us)
+    frame_cnt += 1
+    now = time.monotonic_ns()
+    if now - last_fps_t >= 500000000
+      fps = (frame_cnt.to_i64 * 1000000000 / (now - last_fps_t)).to_i32
+      frame_cnt = 0
+      last_fps_t = now
+    end
+  end
+  0
+end
