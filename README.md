@@ -1,5 +1,7 @@
 # hlsand
 
+[![License: BSD-3-Clause](https://img.shields.io/badge/License-BSD_3--Clause-blue.svg)](LICENSE)
+
 A multi-threaded 2M-pixel falling-sand and thermodynamics sandbox written in **H** (`src/hlsand.hln`), using [`hlwin`](https://github.com/buntatoes/hllibs/tree/main/hlwin) for Wayland/X11 windowing and [`hlgraphics`](https://github.com/buntatoes/hllibs/tree/main/hlgraphics) for the HUD overlay.
 
 Paint, ignite, dissolve, zoom, and reshape procedurally generated worlds across a default `1920x1080` grid (`2,073,600` cells) rendered on CPU with zero garbage collection in the simulation and render loops (`@[nogc]`).
