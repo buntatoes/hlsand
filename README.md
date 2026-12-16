@@ -10,7 +10,7 @@ Paint, ignite, dissolve, zoom, and reshape procedurally generated worlds across 
 > Linux and FreeBSD (`x86_64` / `amd64`, Wayland or X11/XWayland). Results and compatibility on different hardware or desktop setups may vary.
 
 > [!NOTE]
-> **Developer's Note:** AI was used throughout this project for coding/development.
+> **Developer's Note:** AI was used throughout development of this project.
 
 ## Try It Now
 
