@@ -5,30 +5,42 @@ A multi-threaded 2M-pixel falling-sand and thermodynamics sandbox written in **H
 Paint, ignite, dissolve, zoom, and reshape procedurally generated worlds across a default `1920x1080` grid (`2,073,600` cells) rendered on CPU with zero garbage collection in the simulation and render loops (`@[nogc]`).
 
 > [!WARNING]
-> Linux only (`x86_64`, Wayland or X11/XWayland). This has only been built and tested on my Linux PC; results and compatibility on other hardware or systems may vary.
+> Linux and FreeBSD (`x86_64` / `amd64`, Wayland or X11/XWayland). Results and compatibility on different hardware or desktop setups may vary.
 
 > [!NOTE]
 > **Developer's Note:** AI was used throughout this project for coding/development.
 
-## Install
+## Try It Now
 
-Requires the [H toolchain](https://github.com/buntatoes/h-lang) (`hlc` and `hlpkg`).
+Install and run immediately in one command (installs the [H toolchain](https://github.com/buntatoes/h-lang) automatically if it is not already in `PATH`):
 
-### Option 1: Install script
+**Linux:**
+```sh
+curl -fsSL https://raw.githubusercontent.com/buntatoes/hlsand/main/scripts/install.sh | sh && ~/.local/bin/hlsand
+```
+
+**FreeBSD:**
+```sh
+fetch -qo - https://raw.githubusercontent.com/buntatoes/hlsand/main/scripts/install.sh | sh && ~/.local/bin/hlsand
+```
+
+Start in a window instead of fullscreen by adding `--windowed` at the end (for example, `... && ~/.local/bin/hlsand --windowed`).
+
+## Other Install Options
+
+### Install only (custom prefix supported via `PREFIX=/usr/local sh`)
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/buntatoes/hlsand/main/scripts/install.sh | sh
 ```
 
-Install into a custom prefix with `PREFIX=/usr/local sh`.
-
-### Option 2: `hlpkg` package manager
+### `hlpkg` package manager
 
 ```sh
 hlpkg install buntatoes/hlsand --name hlsand
 ```
 
-### Option 3: Build from source
+### Build from source
 
 ```sh
 git clone https://github.com/buntatoes/hlsand.git
