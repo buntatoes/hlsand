@@ -1,0 +1,14 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=hlsand
+GenericName=Falling-Sand Sandbox
+Comment=Multi-threaded falling-sand thermodynamics sandbox written in H
+TryExec=hlsand
+Exec=hlsand
+Icon=hlsand
+Terminal=false
+Categories=Game;Simulation;
+Keywords=sand;physics;simulation;sandbox;cellular;
+StartupWMClass=hlsand
+StartupNotify=true

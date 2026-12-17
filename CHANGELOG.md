@@ -2,6 +2,15 @@
 
 All notable changes to `hlsand` are documented in this file.
 
+## [Unreleased]
+
+### Added
+- Added application icon (`assets/hlsand.svg`) and desktop launcher entry (`assets/hlsand.desktop`) for Linux and FreeBSD desktop environments (`Game;Simulation;`, `StartupWMClass=hlsand`).
+
+### Changed
+- Updated `hllibs` dependencies (`hlwin`, `hlgraphics`) in `h.toml` and `h.lock` from `v0.3.0` to `v0.4.2`.
+- Updated `scripts/install.sh` and `Makefile` (`install:` target) to install `hlsand.desktop` (with `TryExec` and `Exec` pointing to the installed binary path) and `hlsand.svg` into user XDG `applications` and `icons/hicolor/scalable/apps` directories (as well as system `/usr/share` or `/usr/local/share` when `PREFIX` is under `/usr` and writable, or `$(DESTDIR)$(PREFIX)/share` when `DESTDIR` is set), and refresh desktop/icon caches when available.
+
 ## [0.1.0] - 2026-12-10
 
 ### Added

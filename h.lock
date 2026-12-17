@@ -3,12 +3,12 @@ version = 1
 
 [[package]]
 name = "hlgraphics"
-url = "https://github.com/buntatoes/hllibs/archive/refs/tags/v0.3.0.tar.gz"
-sha256 = "312c843ddb200c3d44899f6db955b418482401c31171f449a994f0d51aed7e19"
+url = "https://github.com/buntatoes/hllibs/archive/refs/tags/v0.4.2.tar.gz"
+sha256 = "3f699c9f7bf8a0bd2901a75c5d501a137a69183aac341d652437eeb92e2edea2"
 subdir = "hlgraphics"
 
 [[package]]
 name = "hlwin"
-url = "https://github.com/buntatoes/hllibs/archive/refs/tags/v0.3.0.tar.gz"
-sha256 = "312c843ddb200c3d44899f6db955b418482401c31171f449a994f0d51aed7e19"
+url = "https://github.com/buntatoes/hllibs/archive/refs/tags/v0.4.2.tar.gz"
+sha256 = "3f699c9f7bf8a0bd2901a75c5d501a137a69183aac341d652437eeb92e2edea2"
 subdir = "hlwin"

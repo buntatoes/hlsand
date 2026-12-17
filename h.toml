@@ -6,5 +6,5 @@ entry = "src/hlsand.hln"
 opt = 3
 
 [dependencies]
-hlwin = { github = "buntatoes/hllibs", tag = "v0.3.0", subdir = "hlwin" }
-hlgraphics = { github = "buntatoes/hllibs", tag = "v0.3.0", subdir = "hlgraphics" }
+hlwin = { github = "buntatoes/hllibs", tag = "v0.4.2", subdir = "hlwin" }
+hlgraphics = { github = "buntatoes/hllibs", tag = "v0.4.2", subdir = "hlgraphics" }
