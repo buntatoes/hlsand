@@ -1,6 +1,6 @@
 # hlsand
 
-[![License: BSD-3-Clause](https://img.shields.io/badge/License-BSD_3--Clause-blue.svg)](LICENSE)
+[![License: BSD-3-Clause](https://img.shields.io/badge/License-BSD_3--Clause-green.svg)](LICENSE)
 
 A multi-threaded 2M-pixel falling-sand and thermodynamics sandbox written in **H** (`src/hlsand.hln`), using [`hlwin`](https://github.com/buntatoes/hllibs/tree/main/hlwin) for Wayland/X11 windowing and [`hlgraphics`](https://github.com/buntatoes/hllibs/tree/main/hlgraphics) for the HUD overlay.
 
